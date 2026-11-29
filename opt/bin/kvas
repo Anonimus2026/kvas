@@ -668,7 +668,7 @@ case "${1}" in
 						if [ "$proto" = "hysteria" ]; then
 							_s=$(_sec); _t=$(_ts); echo "[KVAS_SET] $_t >>> service_action S99hysteria start" >&2; echo "[KVAS_SET] $_t >>> service_action S99hysteria start" >> "$LOG"
 							service_action S99hysteria start > /dev/null 2>&1
-							_d=$(( $(_sec) - $(_s) )); _t=$(_ts); echo "[KVAS_SET] $_t <<< service_action S99hysteria start (${_d}s)" >&2; echo "[KVAS_SET] $_t <<< service_action S99hysteria start (${_d}s)" >> "$LOG"
+							_d=$(( $(_sec) - _s )); _t=$(_ts); echo "[KVAS_SET] $_t <<< service_action S99hysteria start (${_d}s)" >&2; echo "[KVAS_SET] $_t <<< service_action S99hysteria start (${_d}s)" >> "$LOG"
 						fi
 						if [ "$proto" = "awg" ]; then
 							_s=$(_sec); _t=$(_ts); echo "[KVAS_SET] $_t >>> service_action S99awg start" >&2; echo "[KVAS_SET] $_t >>> service_action S99awg start" >> "$LOG"
