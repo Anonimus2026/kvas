@@ -436,6 +436,7 @@ case "${1}" in
 			del|rm)		agg_cmd_del "${3}" ;;
 			list)		agg_cmd_list ;;
 			on)			agg_cmd_on ;;
+			auto)		agg_cmd_auto ;;
 			off)		agg_cmd_off ;;
 			check)		agg_cmd_check "${3}" ;;
 			purge)		agg_cmd_purge ;;

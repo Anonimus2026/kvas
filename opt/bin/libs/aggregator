@@ -72,6 +72,34 @@ agg_set(){ # $1=key $2=value
 
 agg_enabled(){ [ "$(agg_get ENABLED)" = "1" ]; }
 
+agg_mode(){
+	if ! agg_enabled; then printf off
+	elif [ "$(agg_active_idx)" != 0 ] && [ "$(agg_get CHOICE)" = manual ]; then printf manual
+	else printf auto; fi
+}
+
+agg_revision(){
+	[ -r "$AGG_POOL_FILE" ] || { printf 0; return; }
+	md5sum < "$AGG_POOL_FILE" | cut -d' ' -f1
+}
+
+# Only one Web UI selection can wait for the aggregator at a time.
+agg_select_job(){
+	local job=$1 action=$2 n=$3 revision=$4 start result=busy
+	start=$(date +%s)
+	AGG_ERROR=''
+	if agg_wait_lock 120 && agg_abort_check "$start"; then
+		printf '%s checking\n' "$job" > "$AGG_LOCK.job"
+		if [ "$action" = agg_set ]; then
+			agg_cmd_set "$n" "$revision" && result=ok || result=${AGG_ERROR:-failed}
+		else
+			agg_cmd_auto && result=ok || result=${AGG_ERROR:-failed}
+		fi
+	fi
+	printf '%s %s\n' "$job" "$result" > "$AGG_LOCK.job"
+	rmdir "$AGG_LOCK.pending" 2>/dev/null || true
+}
+
 agg_active_idx(){ local _a; _a=$(agg_get ACTIVE); [ -n "${_a}" ] || _a=0; printf '%s' "${_a}"; }
 
 # ---------------- infra guard (v674) ----------------
@@ -519,7 +547,6 @@ agg_xray_restart_quiet(){
 			service_action S97xray start >/dev/null 2>&1
 		}
 	fi
-	return 0
 }
 
 # v672: перезахват тоннеля (re-bind Keenetic VPN interface to socks, same as
@@ -534,10 +561,10 @@ agg_xray_restart_quiet(){
 # (жалоба 1: «IP не совпадает»). Причина=agg: не трогает очередь failover.
 agg_tunnel_capture(){
 	local _cli _agg_en _do=0 _try=0
-	_cli=$(sed -n 's/^INFACE_CLI=//p' /opt/etc/kvas.conf 2>/dev/null | head -1)
+	_cli=$(sed -n 's/^INFACE_CLI=//p' "${KVAS_CONF_FILE:-/opt/etc/kvas.conf}" 2>/dev/null | head -1)
 	_agg_en=$(agg_get ENABLED 2>/dev/null)
 	case "${_cli}" in
-		Proxy21|vless|t2s21) _do=1 ;;
+		Proxy21|vless|t2s21) return 0 ;;
 		# v688: явная «Вкл» на сервере — ENABLED ставится ПОСЛЕ apply, без форса
 		# capture тоннель оставался на прежнем интерфейсе (конфиг xray менялся,
 		# трафик шёл мимо — жалоба: «кнопка Вкл не включает выбранный vless»)
@@ -545,16 +572,15 @@ agg_tunnel_capture(){
 	esac
 	[ "${_do}" = "1" ] || return 0
 	while [ "${_try}" -lt 2 ]; do
-		KVAS_SWITCH_REASON=agg /opt/apps/kvas/bin/kvas vpn set vless >/dev/null 2>&1 || true
-		_cli=$(sed -n 's/^INFACE_CLI=//p' /opt/etc/kvas.conf 2>/dev/null | head -1)
-		case "${_cli}" in
-			Proxy21|vless|t2s21) return 0 ;;
-		esac
+		if KVAS_SWITCH_REASON=agg /opt/apps/kvas/bin/kvas vpn set vless >/dev/null 2>&1; then
+			_cli=$(sed -n 's/^INFACE_CLI=//p' "${KVAS_CONF_FILE:-/opt/etc/kvas.conf}" 2>/dev/null | head -1)
+			case "${_cli}" in Proxy21|vless|t2s21) return 0 ;; esac
+		fi
 		_try=$((_try + 1))
 		printf 'Aggregator: tunnel bind did not stick (INFACE_CLI=%s) - retry %s/2\n' "${_cli:-empty}" "${_try}"
 	done
 	printf 'Aggregator: WARNING: VLESS tunnel is not active (INFACE_CLI=%s) - traffic bypasses the aggregator\n' "${_cli:-empty}"
-	return 0
+	return 1
 }
 
 # ---------------- авто-возврат тоннеля (v686) ----------------
@@ -739,12 +765,14 @@ agg_test_link(){ # $1=link -> 0 if live
 # wan-guard до и после теста).
 agg_isolated_test(){ # $1=link -> 0 жив / 1 мёртв / 2 infra
 	local _rc=0 _trc=0 _hp _h _p
-	agg_wan_ok || return 2
+	# Для одного выбранного сервера сразу проверяем VLESS. Предварительный
+	# telnet может ждать 4 с, а недоступность сайта проверки WAN не мешает выбору.
+	if [ "$2" != manual ]; then agg_wan_ok || return 2; fi
 	_AGG_DEEP_REASON=""
 	# v689: TCP-префильтр — закрытый порт отсекается за 1-4с вместо 8-17с deep;
 	# открытый порт ≠ VLESS жив, поэтому deep-тест всё равно выполняется.
 	# Паттерн уже одобрен в standby-скрининге (agg_sb_round).
-	agg_link_tcp "$1" || _trc=$?
+	if [ "$2" != manual ]; then agg_link_tcp "$1" || _trc=$?; fi
 	if [ "${_trc}" = "1" ]; then
 		# порт не число / ссылка без host:port — это битая ссылка, а не «закрытый порт»
 		_hp=$(agg_link_hp "$1")
@@ -800,21 +828,33 @@ agg_apply_link(){ # $1=idx $2=link -> 0 ok
 		_had=1
 	fi
 	mv -f "$_candidate" "$VLESS_CONFIG_FILE" || { rm -f "$_candidate" "$_bak"; return 1; }
-	agg_xray_restart_quiet
-	sleep 2
-	if ! _agg_probe_run; then
-		printf 'Aggregator: #%s failed live SOCKS probe after apply; restoring previous config\n' "$1"
+	local _failure=restart
+	if agg_xray_restart_quiet; then
+		sleep 2
+		_failure=probe
+		if _agg_probe_run; then
+			_failure=bind
+			if agg_tunnel_capture; then _failure=''; fi
+		fi
+	fi
+	if [ -n "$_failure" ]; then
+		AGG_ERROR=$_failure
+		printf 'Aggregator: #%s failed at %s; restoring previous config\n' "$1" "$_failure"
 		if [ "$_had" = 1 ]; then
-			mv -f "$_bak" "$VLESS_CONFIG_FILE" || return 1
-			agg_xray_restart_quiet
+			mv -f "$_bak" "$VLESS_CONFIG_FILE" && agg_xray_restart_quiet || AGG_ERROR=rollback
 		else
 			rm -f "$VLESS_CONFIG_FILE"
+			"$XRAY_INIT" stop >/dev/null 2>&1 || true
 		fi
+		agg_set PROBE_TS 0
 		return 1
 	fi
 	rm -f "$_bak"
 	printf 'Aggregator: #%s live SOCKS probe OK after apply\n' "$1"
-	agg_tunnel_capture
+	agg_set CHOICE auto
+	agg_set SBLAST 0
+	if [ "$(agg_get STANDBY)" = "$1" ]; then agg_set STANDBY 0; fi
+	if [ "$(agg_get STANDBY2)" = "$1" ]; then agg_set STANDBY2 0; fi
 	_agg_dns_heal
 	return 0
 }
@@ -884,7 +924,7 @@ agg_restore_manual(){
 # 2 неудачи подряд → немедленный emergency scan — худший случай ~2 мин
 # вместо 3x15 мин = 45 мин.
 AGG_FAST_FAIL_MAX=2
-AGG_FAST_PROBE_SEC=60
+AGG_FAST_PROBE_SEC=50  # допуск на задержку запуска cron в соседних минутах
 
 # v679: cron-джобы агрегатора (в т.ч. этот fastprobe) могут отсутствовать после
 # clear/uninstall/переноса (setup удаляет /opt/etc/cron.15min/aggregator, ставят
@@ -958,7 +998,14 @@ _agg_fastprobe_body(){
 	agg_set FASTLAST "$(date +%s)"
 	_agg_cron_heal
 	_act=$(agg_active_idx)
-	[ "${_act}" != "0" ] || return 0   # manual fallback — нечего проверять
+	if [ "$_act" = 0 ]; then
+		[ "$(agg_pool_count)" -gt 0 ] && agg_wan_ok || return 0
+		local _start
+		_start=$(_agg_rot_start)
+		agg_scan "$_start" all || true
+		_agg_rot_advance "$_start"
+		return 0
+	fi
 	_prc=0
 	agg_probe || _prc=$?
 	if [ "${_prc}" = "0" ]; then
@@ -1024,7 +1071,7 @@ _agg_rot_advance(){ # $1=start: после прогона из AGG_SCAN_MAX ок
 # first full-test success becomes ACTIVE; success notify handled by caller
 # v661: не больше AGG_SCAN_MAX полных тестов за запуск — лок держится ~1-2 мин
 agg_scan(){ # $1=start [$2=all]
-	local _total _i _k=0 _link _start _all="${2:-skip}" _max _tr
+	local _total _i _k=0 _visited=0 _link _start _all="${2:-skip}" _max _tr
 	_max="${AGG_SCAN_MAX:-5}"
 	_total=$(agg_pool_count)
 	[ "${_total}" -gt 0 ] || return 1
@@ -1033,8 +1080,10 @@ agg_scan(){ # $1=start [$2=all]
 	case "${_start}" in ''|*[!0-9]*) _start=1 ;; esac
 	[ "${_start}" -ge 1 ] && [ "${_start}" -le "${_total}" ] || _start=1
 	_i="${_start}"
-	while [ "${_k}" -lt "${_max}" ]; do
+	while [ "${_k}" -lt "${_max}" ] && [ "$_visited" -lt "$_total" ]; do
+		_visited=$((_visited + 1))
 		if [ "${_all}" = "all" ] || ! agg_is_dead "${_i}"; then
+			_k=$((_k + 1))
 			_link=$(agg_pool_get "${_i}")
 			_tr=1
 			if [ -n "${_link}" ]; then
@@ -1067,7 +1116,6 @@ agg_scan(){ # $1=start [$2=all]
 		fi
 		_i=$((_i + 1))
 		[ "${_i}" -gt "${_total}" ] && _i=1
-		_k=$((_k + 1))
 	done
 	return 1
 }
@@ -1119,6 +1167,7 @@ agg_emergency(){ # $1=dead active idx: warm standby first, then sequential scan
 	# v674: сеть лежит — ничего не трогаем: не метим standby, не сканируем,
 	# не уводим пул в fallback по инфраструктурной причине
 	agg_wan_ok || return 1
+	agg_set CHOICE auto
 	# v659: сначала проверенные заранее кандидаты (TCP-скрининг) — переключение
 	# за одну попытку apply (~5с) вместо поштучного скана пула
 	while [ "${_slot}" -lt 2 ]; do
@@ -1160,7 +1209,7 @@ agg_emergency(){ # $1=dead active idx: warm standby first, then sequential scan
 	# v674: сеть упала посреди emergency — не уводим рабочий пул в fallback
 	agg_wan_ok || return 1
 	agg_fallback
-	return 1
+	[ "$(agg_active_idx)" != 0 ]
 }
 
 agg_fail_active(){ # $1=active idx: probe fail accounting
@@ -1264,6 +1313,9 @@ agg_lock_age(){ # возраст лока в секундах (0 если нет
 agg_wait_lock(){ # $1=макс. ожидание сек (default AGG_WAIT_LOCK_SEC): ждать свободный лок
 	local _max="${1:-${AGG_WAIT_LOCK_SEC:-120}}" _w=0
 	while [ -f "${AGG_LOCK}" ] && [ "$(agg_lock_age)" -lt 600 ]; do
+		local holder
+		holder=$(agg_lock_pid_read)
+		if [ "$holder" -gt 0 ] 2>/dev/null && ! kill -0 "$holder" 2>/dev/null; then break; fi
 		if [ "${_w}" -ge "${_max}" ]; then
 			printf 'Aggregator: gave up waiting for lock after %ss (busy: %s, %ss old) - press Off to interrupt\n' \
 				"${_max}" "$(agg_lock_tag)" "$(agg_lock_age)"
@@ -1438,6 +1490,7 @@ _agg_cmd_purge(){
 	case " ${_deadlist} " in *" ${_ci} "*) _ci=1 ;; esac
 	printf 'ENABLED=%s\nACTIVE=%s\nLASTCHECK=%s\nSUBUPDATED=%s\nSUBALIVE=%s\n' \
 		"${_en}" "${_new_act}" "${_lc}" "${_su}" "${_sa}" > "${AGG_STATE_FILE}"
+	if [ "$_new_act" != 0 ] && grep -qx CHOICE=manual "$_osf"; then agg_set CHOICE manual; fi
 	[ -n "${_pt}" ] && agg_set PROBE_TS "${_pt}"
 	[ -n "${_po}" ] && agg_set PROBE_OK "${_po}"
 	[ -n "${_ps}" ] && agg_set PROBE_SRC "${_ps}"
@@ -1561,8 +1614,8 @@ agg_status_line(){ # single line for bot/status text
 		_link=$(agg_pool_get "${_act}")
 		_host=$(printf '%s' "${_link}" | sed 's|^vless://||; s|^[^@]*@||; s|[:/?#].*$||')
 	fi
-	printf 'Aggregator VLESS: %s, pool %s, active %s%s, dead %s, manual snapshot %s' \
-		"${_en}" "${_total}" \
+	printf 'Aggregator VLESS: %s, mode %s, pool %s, active %s%s, dead %s, manual snapshot %s' \
+		"${_en}" "$(agg_mode)" "${_total}" \
 		"$([ "${_act}" != "0" ] && printf '#%s' "${_act}" || printf 'manual')" \
 		"$([ -n "${_host}" ] && printf ' (%s)' "${_host}")" \
 		"${_dead}" \
@@ -1570,6 +1623,8 @@ agg_status_line(){ # single line for bot/status text
 }
 
 agg_status_json(){ # for Web UI (manage.sh agg_status)
+	local _revision
+	_revision=$(agg_revision)
 	local _en=false _act _total _dead _links _fails _sb=0 _sb2=0 _sbl=0 _sberr="" _lk=0 _lkt="" _lka=0 _pok=0 _pts=0 _psrc="" _le=""
 	_en=$(agg_get ENABLED); [ "${_en}" = "1" ] && _en=true || _en=false
 	_act=$(agg_active_idx)
@@ -1609,15 +1664,19 @@ agg_status_json(){ # for Web UI (manage.sh agg_status)
 	    FILENAME==ARGV[1] {split($0,a,"="); if(a[2] ~ /^[0-9]+$/) s[a[1]]=a[2]; next}
 	    /^[[:space:]]*(#|$)/ {next}
 	    {
-	        i++; h=$0; sub(/^[^@]*@/,"",h); sub(/[\/?#].*/,"",h); sub(/:[0-9]+$/,"",h)
+	        i++; h=$0; sub(/^[^@]*@/,"",h); sub(/[\/?#].*/,"",h)
+	        port=h; sub(/^.*:/,"",port); if(port !~ /^[0-9]+$/) port=""
+	        sub(/:[0-9]+$/,"",h)
+	        label=index($0,"#") ? substr($0,index($0,"#")+1) : ""
+	        gsub(/[[:cntrl:]"\\|<>]/,"",label); if(length(label)>256) label=""
 	        gsub(/[^a-zA-Z0-9._:\[\]-]/,"",h); if(h=="") h="?"
 	        f=s["FAIL_" i]+0; d=s["DEAD_" i]+0; al=s["ALIVE_" i]+0; tcp=s["TCP_" i]+0
 	        if(d || now-al>ttl) al=0
 	        if(d) {if(dead!="") dead=dead ","; dead=dead i}
 	        if(f) {if(fails!="") fails=fails ","; fails=fails "\"" i "\":" f}
-	        printf "%s{\"n\":%d,\"host\":\"%s\",\"dead\":%d,\"fails\":%d,\"active\":%d,\"tcp\":%.0f,\"alive\":%.0f,\"dead_ts\":%.0f}", (i>1 ? "," : ""),i,h,(d>0),f,(!d && active==i),(d ? 0 : tcp),al,d
+	        printf "%s{\"n\":%d,\"host\":\"%s\",\"port\":\"%s\",\"label\":\"%s\",\"dead\":%d,\"fails\":%d,\"active\":%d,\"tcp\":%.0f,\"alive\":%.0f,\"dead_ts\":%.0f}", (i>1 ? "," : ""),i,h,port,label,(d>0),f,(!d && active==i),(d ? 0 : tcp),al,d
 	    }
-	    END {printf "|[%s]|{%s}",dead,fails}' "$_state" "$AGG_POOL_FILE") || return 1
+	    END {printf "|[%s]|{%s}",dead,fails}' "$_state" "$([ -r "$AGG_POOL_FILE" ] && printf '%s' "$AGG_POOL_FILE" || printf /dev/null)") || return 1
 	_links=${_rows%%|*}
 	_rows=${_rows#*|}
 	_dead=${_rows%%|*}
@@ -1629,7 +1688,8 @@ agg_status_json(){ # for Web UI (manage.sh agg_status)
 	[ "${_sb}" != "0" ] && agg_is_dead "${_sb}" && _sb=0
 	[ "${_sb2}" != "0" ] && agg_is_dead "${_sb2}" && _sb2=0
 	[ "${_total}" -eq 0 ] && _links=""
-	printf '{"ok":true,"enabled":%s,"active":%s,"total":%s,"dead":%s,"fails":%s,"has_manual":%s,"standby":%s,"standby2":%s,"sb_last":%s,"sb_err":"%s","locked":%s,"lock_tag":"%s","lock_age":%s,"probe_ok":%s,"probe_ts":%s,"probe_src":"%s","sub_set":%s,"sub_host":"%s","sub_updated":%s,"sub_alive":%s,"sub_res":"%s","lasterr":"%s","links":[%s]}\n' \
+	printf '{"ok":true,"mode":"%s","revision":"%s","enabled":%s,"active":%s,"total":%s,"dead":%s,"fails":%s,"has_manual":%s,"standby":%s,"standby2":%s,"sb_last":%s,"sb_err":"%s","locked":%s,"lock_tag":"%s","lock_age":%s,"probe_ok":%s,"probe_ts":%s,"probe_src":"%s","sub_set":%s,"sub_host":"%s","sub_updated":%s,"sub_alive":%s,"sub_res":"%s","lasterr":"%s","links":[%s]}\n' \
+		"$(agg_mode)" "$_revision" \
 		"${_en}" "${_act}" "${_total}" "${_dead}" "${_fails}" \
 		"$([ -f "${AGG_MANUAL_FILE}" ] && printf true || printf false)" \
 		"${_sb}" "${_sb2}" "${_sbl}" "${_sberr}" \
@@ -1861,6 +1921,7 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 	_start=$(_agg_rot_start)
 	_i="${_start}"; _iter=0
 	while [ "${_iter}" -lt "${_total}" ] && [ "${_have}" -lt "${AGG_SUB_TARGET}" ] && [ "${_tests}" -lt "${AGG_SUB_TEST_MAX}" ]; do
+		[ -d "$AGG_LOCK.pending" ] && break
 		[ "$(date +%s)" -lt "$_deadline" ] || break
 		_iter=$((_iter + 1))
 		_idx="${_i}"; _i=$((_i + 1))
@@ -1912,8 +1973,9 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 }
 
 agg_cmd_on(){ AGG_LOCK_TAG=on agg_locked _agg_cmd_on; }
+agg_cmd_auto(){ AGG_LOCK_TAG=auto agg_locked _agg_cmd_on; }
 _agg_cmd_on(){
-	local _total _start
+	local _start _active _rc=0
 	# v682: пустой пул + настроенная подписка -> подгружаем сами (раньше тупик:
 	# «Из подписки» требовал ON, ON требовал ссылку в пуле — пользователь шёл
 	# добавлять ссылку вручную. Теперь save -> «Из подписки» -> Вкл работает)
@@ -1929,11 +1991,20 @@ _agg_cmd_on(){
 	}
 	agg_pre_enable || return 1
 	agg_set ENABLED 1
-	# v661: старт скана рандомизируем (иначе каждое нажатие Вкл тестирует одни и те же
-	# первые 5 серверов, а следующие «мёртвые» навсегда); AGG_SCAN_MAX ограничивает
-	# количество полных тестов за запуск — лок держится ~1-2 мин, не 20
-	_total=$(agg_pool_count)
-	_start=$(( ($(date +%s) % _total) + 1 ))
+	agg_set CHOICE auto
+	_active=$(agg_active_idx)
+	if [ "$_active" != 0 ]; then
+		agg_probe || _rc=$?
+		case $_rc in
+			0) _agg_active_ok "$_active"; agg_tunnel_capture || { AGG_ERROR=bind; return 1; }; return 0 ;;
+			2) AGG_ERROR=infra; return 1 ;;
+			*) agg_emergency "$_active" && return 0; AGG_ERROR=search; return 1 ;;
+		esac
+	fi
+	if grep -q '^ALIVE_[0-9]*=[1-9]' "$AGG_STATE_FILE"; then
+		_agg_sub_switch_alive && return 0
+	fi
+	_start=$(_agg_rot_start)
 	if agg_scan "${_start}" all; then
 		# v672: явно подтверждаем живость выбранного (пользователь: «сканирование
 		# не показало что он жив») — try_apply вернул 0 только после успешной пробы
@@ -1941,7 +2012,9 @@ _agg_cmd_on(){
 		return 0
 	fi
 	agg_set ACTIVE 0
-	printf 'Aggregator: ON, none of the first %s tested candidates is alive (press On again to test the next ones), staying on manual config\n' "${AGG_SCAN_MAX:-5}"
+	_agg_rot_advance "$_start"
+	AGG_ERROR=search
+	printf 'Aggregator: no working candidate yet; fastprobe will continue automatically\n'
 	return 1
 }
 
@@ -1966,10 +2039,13 @@ agg_cmd_off(){
 	_agg_kill_workers TERM
 	sleep 1
 	_agg_kill_workers KILL
+	rm -f "$AGG_LOCK.job"
+	rmdir "$AGG_LOCK.pending" 2>/dev/null || true
 	AGG_LOCK_TAG=off agg_locked _agg_cmd_off
 }
 _agg_cmd_off(){
 	agg_set ENABLED 0
+	agg_set CHOICE auto
 	agg_set ACTIVE 0
 	local _i _total
 	_total=$(agg_pool_count)
@@ -1990,16 +2066,23 @@ _agg_cmd_off(){
 agg_cmd_set(){ AGG_LOCK_TAG=set agg_locked _agg_cmd_set "$@"; }
 _agg_cmd_set(){ # $1=index: manual switch to a pool entry
 	local _n="$1" _link _total _prev _tc
+	if [ -n "$2" ] && [ "$2" != "$(agg_revision)" ]; then AGG_ERROR=changed; return 1; fi
 	_total=$(agg_pool_count)
 	case "${_n}" in ''|*[!0-9]*) printf 'Aggregator: usage: kvas aggregator set <N>\n'; return 1 ;; esac
 	[ "${_n}" -ge 1 ] 2>/dev/null && [ "${_n}" -le "${_total}" ] 2>/dev/null || {
 		printf 'Aggregator: no server #%s (pool has %s)\n' "${_n:-?}" "${_total}"; return 1; }
 	_link=$(agg_pool_get "${_n}")
 	[ -n "${_link}" ] || { printf 'Aggregator: #%s is not a valid link\n' "${_n}"; return 1; }
+	if agg_enabled && [ "$(agg_active_idx)" = "$_n" ] && agg_probe; then
+		agg_tunnel_capture || { AGG_ERROR=bind; return 1; }
+		_agg_active_ok "$_n"
+		agg_set CHOICE manual
+		return 0
+	fi
 	agg_pre_enable || return 1
 	# v678: изолированный тест, затем однократное применение победителя
 	_tc=0
-	agg_isolated_test "${_link}" || _tc=$?
+	agg_isolated_test "${_link}" manual || _tc=$?
 	if [ "${_tc}" = "0" ]; then
 		# v688: ENABLED ещё 0 (агрегатор выключен) — форсируем захват тоннеля
 		AGG_FORCE_CAPTURE=1
@@ -2011,6 +2094,7 @@ _agg_cmd_set(){ # $1=index: manual switch to a pool entry
 		AGG_FORCE_CAPTURE=0
 		agg_set ENABLED 1
 		agg_set ACTIVE "${_n}"
+		agg_set CHOICE manual
 		agg_set "DEAD_${_n}" 0
 		agg_set "FAIL_${_n}" 0
 		agg_set "ALIVE_${_n}" "$(date +%s)"   # v672: метка живости для UI
@@ -2019,10 +2103,12 @@ _agg_cmd_set(){ # $1=index: manual switch to a pool entry
 	fi
 	# v674: инфраструктурный отказ — сервер не проверялся, fails не копим
 	if [ "${_tc}" = "2" ]; then
+		AGG_ERROR=infra
 		printf 'Aggregator: infra down (no tools or network) - server #%s not tested\n' "${_n}"
 		return 1
 	fi
 	printf 'Aggregator: server #%s failed isolated test (%s)\n' "${_n}" "$(_agg_why)"
+	AGG_ERROR=unreachable
 	agg_enabled && agg_count_fail "${_n}"
 	return 1
 }
@@ -2171,6 +2257,7 @@ _agg_cmd_check_all(){
 	_t0=$(date +%s)
 	_i="${_start}"
 	while [ "${_k}" -lt "${_total}" ]; do
+		if [ -d "$AGG_LOCK.pending" ]; then agg_set CHECKIDX "$_i"; return 0; fi
 		if [ "${_i}" = "${_act}" ]; then
 			: # активный не перетестим (бессмысленный restart xray с тем же конфигом)
 		else

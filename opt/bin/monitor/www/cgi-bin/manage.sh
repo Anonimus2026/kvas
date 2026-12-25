@@ -785,19 +785,33 @@ main() {
 				</dev/null 2>&1 | /opt/apps/kvas/bin/main/tsfilter > /opt/var/kvas/agg.last.log &
 			json_ok "Aggregator: subscription fetch started (waits if busy), then press On to enable (log: /opt/var/kvas/agg.last.log)"
 			;;
-		agg_del|agg_set)
+		agg_progress)
+			check_token "$token"
+			read -r _job _phase 2>/dev/null < /tmp/kvas-aggregator.lock.job || json_error 'Операция прервана'
+			printf '{"ok":true,"job":"%s","phase":"%s"}\n' "$_job" "$_phase"
+			;;
+		agg_del|agg_set|agg_auto)
 			check_token "$token"
 			# v635: greedy .*n= matched the n= inside "token=" (apiBtn appends &token= last) - anchor to &n=
 			_agg_n=$(echo "$QUERY_STRING" | sed 's/.*&n=//; s/&.*//')
 			[ "${_agg_n}" = "$QUERY_STRING" ] && _agg_n=""
+			[ "$action" = agg_auto ] && _agg_n=0
 			case "${_agg_n}" in ''|*[!0-9]*) json_error "n required (1..pool)" ;; esac
 			# v660: всё в фон (httpd-таймаут CGI). v661: ждём чужой лок до 120с.
 			# v662: sh -c (не скобки) — в локе пишется pid этого sh; Off может его убить
 			# v663: t0 + abort — если пользователь нажал Off пока ждали лок, действие отменяется
-			if [ "$action" = "agg_set" ]; then
-				sh -c '. /opt/apps/kvas/bin/libs/aggregator 2>/dev/null || exit 0; _t0=$(date +%s); agg_wait_lock 120 || exit 1; agg_abort_check "${_t0}" || { echo "Aggregator: aborted (Off pressed while waiting)"; exit 1; }; agg_cmd_set "'"${_agg_n}"'"' \
-					</dev/null 2>&1 | /opt/apps/kvas/bin/main/tsfilter > /opt/var/kvas/agg.last.log &
-				json_ok "Aggregator: switching to #${_agg_n} started (waits up to 2min if busy), refresh status in ~15s (log: /opt/var/kvas/agg.last.log)"
+			if [ "$action" != agg_del ]; then
+				_rev=$(printf '%s' "$QUERY_STRING" | sed -n 's/.*&rev=\([^&]*\).*/\1/p')
+				case "$_rev" in *[!0-9a-f]*) json_error 'Обновите список серверов' ;; esac
+				_pending=/tmp/kvas-aggregator.lock.pending
+				_now=$(date +%s)
+				if [ -d "$_pending" ] && [ $((_now - $(stat -c %Y "$_pending" || echo "$_now"))) -gt 600 ]; then rmdir "$_pending"; fi
+				mkdir "$_pending" 2>/dev/null || json_error 'Переключение уже выполняется'
+				_job=$_now-$$
+				printf '%s waiting\n' "$_job" > /tmp/kvas-aggregator.lock.job
+				sh -c '. /opt/apps/kvas/bin/libs/aggregator && agg_select_job "$@"' worker "$_job" "$action" "$_agg_n" "$_rev" \
+					</dev/null 2>&1 | /opt/apps/kvas/bin/main/tsfilter >> /opt/var/kvas/agg.last.log &
+				printf '{"ok":true,"job":"%s"}\n' "$_job"
 			else
 				sh -c '. /opt/apps/kvas/bin/libs/aggregator 2>/dev/null || exit 0; _t0=$(date +%s); agg_wait_lock 120 || exit 1; agg_abort_check "${_t0}" || { echo "Aggregator: aborted (Off pressed while waiting)"; exit 1; }; agg_cmd_del "'"${_agg_n}"'"' \
 					</dev/null 2>&1 | /opt/apps/kvas/bin/main/tsfilter > /opt/var/kvas/agg.last.log &

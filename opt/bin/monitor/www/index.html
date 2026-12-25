@@ -403,9 +403,10 @@ window.addEventListener('error', function(e){
 
   <!-- Aggregator VLESS -->
   <div class="card">
-    <h3>Aggregator VLESS</h3>
+    <h3>Агрегатор VLESS <span id="aggMode" style="font-size:12px;color:#8b949e"></span></h3>
+    <div id="aggCurrent" aria-live="polite" style="margin-bottom:8px;overflow-wrap:anywhere"></div>
     <div class="card-row" style="flex-wrap:wrap;gap:6px;">
-      <button id="aggOnBtn" class="btn btn-sm success" onclick="aggAct('on',this)">Включить</button>
+      <button id="aggOnBtn" class="btn btn-sm success" onclick="aggSet(0,this)" title="Проверить текущий тоннель и включить автоматический выбор">Авто</button>
       <button id="aggOffBtn" class="btn btn-sm danger" onclick="aggAct('off',this)" title="Выключить и прервать текущий скан/проверку, если идёт (v662)">Выключить</button>
       <button class="btn btn-sm" onclick="aggAct('check',this)">Проверить</button>
       <button class="btn btn-sm" onclick="aggCheckAll(this)" title="Полная проверка ВСЕГО пула (~3 мин за нажатие; если не успело — нажмите ещё раз, продолжит с места остановки) (v664)">Проверить всё</button>
@@ -414,8 +415,10 @@ window.addEventListener('error', function(e){
       <button class="btn btn-sm" onclick="aggLog(this)" title="Последний лог действий агрегатора (v661; v689 — с датой/временем и причинами отказов)">Лог</button>
       <button class="btn btn-sm" onclick="loadAgg()">Обновить</button>
     </div>
+    <div id="aggProgress" role="status" style="font-size:13px;margin-top:8px;color:#58a6ff"></div>
     <div id="aggInfo" style="font-size:12px;color:#8b949e;margin-top:6px;">-</div>
-    <div id="aggPool" style="margin-top:6px;max-height:200px;overflow-y:auto;"></div>
+    <div style="font-size:12px;margin-top:6px">«Выбрать» оставит тоннель активным до сбоя. После двух неудачных минутных проверок агрегатор сам подберёт замену.</div>
+    <div id="aggPool" style="margin-top:6px;max-height:300px;overflow-y:auto;"></div>
     <div class="card-row" style="gap:6px;margin-top:6px;">
       <input id="aggLink" placeholder="vless://..." style="flex:1;min-width:0;padding:6px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#c9d1d9;font-size:12px;">
       <button class="btn btn-sm" onclick="aggAdd(this)">Добавить</button>
@@ -1019,17 +1022,17 @@ function renderHealthDetail(which) {
         /* v689: «живых ~N» врал (это просто не-dead) — точные счётчики и даты
            живут в карточке Aggregator ниже (там же причины отказов) */
         'Точные счётчики (подтверждённые живые/без проверки) и даты — в карточке «Aggregator VLESS».<br>' +
-        (aggSb > 0 ? 'Standby: #' + aggSb + ' проверен — переключение мгновенное.<br>'
+        (aggSb > 0 ? 'Резерв: #' + aggSb + ' — будет проверен перед подключением.<br>'
                    : 'Standby: ещё не проверен (скрининг каждые 10 мин).<br>') +
         'Fast-fail: активный проверяется каждую минуту, 2 неудачи → автоскан.<br>' +
         'Проверить: <code>kvas aggregator check</code>';
     } else {
-      el.innerHTML = '<b style="color:#d29922">Aggregator: ON, нет активного сервера (manual)</b><br>' +
+      el.innerHTML = '<b style="color:#d29922">Агрегатор включён, идёт поиск сервера</b><br>' +
         'Пул: ' + aggTotal + ' (dead ' + aggDead + ').<br>' +
         'Все серверы dead или scan не нашёл живой.<br>' +
         /* v689: раньше здесь была одна подсказка «попробуйте check» — система
            продолжает работать сама, это надо показывать */
-        'Система сама продолжает искать: автоскан каждые 15 мин, обновление из подписки каждые 6 ч (следующее — в карточке «Aggregator VLESS»).<br>' +
+        'Свободная минутная задача продолжит поиск. Подписка обновляется каждые 6 часов.<br>' +
         'Диагностика: карточка «Aggregator VLESS» → «Лог» — с датой/временем и причинами отказов (parse/xray/probe/tcp).<br>' +
         'Попробуйте: <code>kvas aggregator check</code> или «Проверить всё» в карточке.';
     }
@@ -1596,7 +1599,7 @@ function loadSystemStatus() {
             var _aggNum = t.agg_active ? ('#' + t.agg_active) : '';
             var _aggHost = t.agg_host ? (' · ' + t.agg_host) : '';
             var _aggTxt = '<b style="color:#58a6ff;">Aggregator</b> ' + tunnelState(t.vless) +
-              ' <span style="color:#8b949e;font-size:11px;">(VLESS' + (_aggNum ? ' ' + _aggNum : ' manual') + _aggHost + ')</span>';
+              ' <span style="color:#8b949e;font-size:11px;">(VLESS' + (_aggNum ? ' ' + _aggNum : ' · поиск') + _aggHost + ')</span>';
             if (mode !== 'vless') {
               var _curTun = (mode === 'hysteria') ? 'Hysteria' : (t.other_desc || mode || '?');
               _aggTxt += ' <span style="color:#d29922;">· тоннель: ' + _curTun + ' ⚠</span>';
@@ -2217,29 +2220,39 @@ function aggSbErrText(code){
   if (code.indexOf('deep_failed#') === 0) return 'VLESS-тест кандидата #' + code.substring(12) + ' не прошёл';
   return code;
 }
+var aggPending=false, aggRevision='', aggLoadId=0;
+function aggServerName(e){
+  var label=e.label || '';
+  try { label=decodeURIComponent(label); } catch (_) {}
+  return (label ? label+' · ' : '')+e.host+(e.port?':'+e.port:'');
+}
+setInterval(function(){
+  var card=document.getElementById('aggCurrent');
+  if (!aggPending && !document.hidden && card && card.offsetParent && AUTH_TOKEN) loadAgg();
+}, 60000);
 function loadAgg(){
+  var id=++aggLoadId;
   api('/cgi-bin/manage.sh?action=agg_status', function(d){
+    if (id!==aggLoadId) return;
     var info = document.getElementById('aggInfo');
     var pool = document.getElementById('aggPool');
-    if (!d || !d.ok) { if (info) info.textContent = '-'; return; }
+    if (!d || !d.ok) { if (info) info.textContent = 'Не удалось получить статус. Нажмите «Обновить».'; return; }
+    aggRevision=d.revision || '';
     /* v671: кнопки Вкл/Выкл отражают состояние (Включить больше не горит зелёным при ON) */
     var onB = document.getElementById('aggOnBtn'), offB = document.getElementById('aggOffBtn');
     if (onB && offB) {
-      if (d.enabled) {
-        onB.classList.remove('success'); onB.disabled = true;
-        onB.title = 'Агрегатор уже включён';
-        offB.disabled = false;
-      } else {
-        onB.classList.add('success'); onB.disabled = false;
-        onB.title = 'Включить';
-        offB.disabled = true;
-      }
+      onB.disabled=aggPending;
+      onB.setAttribute('aria-pressed', String(d.mode==='auto'));
+      offB.disabled=!d.enabled && !aggPending && !d.locked;
     }
-    var act = d.active ? ('#' + d.active) : 'manual';
+    var act = d.active ? ('#' + d.active) : (d.total ? 'Ищу рабочий тоннель…' : 'Список пуст');
     // v663: host активного сервера в инфо-строке — «какой IP работает» видно сразу
     var actHost = '';
-    (d.links || []).forEach(function(e){ if (e.active && e.host) actHost = e.host; });
+    (d.links || []).forEach(function(e){ if (e.active && e.host) actHost = aggServerName(e); });
     if (d.active && actHost) act = '#' + d.active + ' (' + actHost + ')';
+    document.getElementById('aggMode').textContent=!d.enabled ? 'Выключен' : d.mode==='manual' ? 'Выбран вручную' : 'Авто';
+    document.getElementById('aggCurrent').textContent=!d.enabled ? 'Нажмите «Авто» или выберите сервер из списка.' : act +
+      (d.active && d.probe_ts ? (d.probe_ok ? ' · проверен ' : ' · проверка не прошла ') + aggFmtTs(d.probe_ts) : '');
     window._aggDead = (d.dead || []).length;
     window._aggTotal = d.total || 0;
     /* v689: честные счётчики — «живых ~total-dead» врал (это непроверенные);
@@ -2253,13 +2266,9 @@ function loadAgg(){
     var scr;
     if (!d.sb_last) scr = 'скрининг: ещё не запускался';
     else scr = 'скрининг ' + aggFmtTs(d.sb_last) + (aggSbErrText(d.sb_err) ? ' — ' + aggSbErrText(d.sb_err) : ' — ok');
-    if (info) info.textContent = (d.enabled ? 'ON' : 'OFF') + ', active ' + act +
-      ', pool ' + d.total + ' · живых подтв. ' + vAlive + ', без проверки ' + vUntr + ', dead ' + vDead +
-      (d.standby ? (', standby #' + d.standby + (d.standby2 ? '/#' + d.standby2 : '')) : ', standby —') +
-      ', manual ' + (d.has_manual ? 'saved' : 'missing') +
-      /* v664: результат последней пробы — «агент видит живой» vs «сайты не грузятся» */
-      (d.probe_ts ? (' · проба ' + aggFmtTs(d.probe_ts) + (d.probe_ok ? (' ok (' + (d.probe_src || '?') + ')') : ' FAIL')) : '') +
-      ' · ' + scr +
+    if (info) info.textContent = 'Всего: ' + d.total + ' · доступны: ' + vAlive + ' · без проверки: ' + vUntr + ' · недоступны: ' + vDead +
+      (d.standby ? (' · резерв #' + d.standby + (d.standby2 ? '/#' + d.standby2 : '')) : '') +
+      (d.sb_err ? ' · ' + scr : '') +
       /* v689: последняя ошибка теста (дата+время+причина) + когда подписка
          обновится в следующий раз (6-часовой цикл — вместо молчания) */
       (d.lasterr ? (' · последняя ошибка: ' + d.lasterr) : '') +
@@ -2270,10 +2279,10 @@ function loadAgg(){
     (d.links || []).forEach(function(e){
       var isSb = (e.n === d.standby || e.n === d.standby2);
       var col = e.dead ? '#f85149' : (e.active ? '#3fb950' : (isSb ? '#d29922' : '#c9d1d9'));
-      var tags = (e.active ? ' [active]' : '') +
+      var tags = (e.active ? ' · активный' : '') +
         /* v689: dead с датой пометки (раньше [dead] вообще без времени) */
-        (e.dead ? (' [dead' + (e.dead_ts ? ' ' + aggFmtTs(e.dead_ts) : '') + ']') : '') +
-        (isSb ? ' [standby✓]' : '')
+        (e.dead ? ' · недоступен' : '') +
+        (isSb ? ' · резерв' : '')
         + (e.fails ? ' [' + e.fails + '/3]' : '')
         + (e.tcp ? ' [tcp ' + aggFmtTs(e.tcp) + ']' : '')
         /* v672: метка живости — когда сервер последний раз ПОДТВЕРЖДЁН живым
@@ -2281,10 +2290,10 @@ function loadAgg(){
            «сканирование не показало что он жив» */
         + (e.alive ? ' [✓ жив ' + aggFmtTs(e.alive) + ']' : '');
       h += '<div class="card-row" style="gap:6px;justify-content:space-between;align-items:center;padding:3px 0;border-bottom:1px solid #21262d;">'
-        + '<span style="font-size:12px;color:' + col + ';min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">#' + e.n + ' ' + e.host + tags + '</span>'
+        + '<span style="font-size:12px;color:' + col + ';min-width:0;overflow-wrap:anywhere;">#' + e.n + ' ' + traceEsc(aggServerName(e)) + tags + '</span>'
         + '<span style="display:flex;gap:4px;flex:0 0 auto;">'
         + '<button class="btn btn-sm" onclick="aggCheck(' + e.n + ',this)" title="Полный тест этого сервера (~15-30с)">✓</button>'
-        + '<button class="btn btn-sm" onclick="aggSet(' + e.n + ',this)" title="Switch to this server">Вкл</button>'
+        + '<button class="btn btn-sm aggSelect" onclick="aggSet(' + e.n + ',this)" '+(aggPending || e.active?'disabled':'')+'>'+(e.active?'Активен':'Выбрать')+'</button>'
         + '<button class="btn btn-sm danger" onclick="aggDel(' + e.n + ',this)" title="Remove from pool">X</button>'
         + '</span></div>';
     });
@@ -2410,13 +2419,38 @@ function aggClear(btn){
   }, 240000);
 }
 function aggSet(n, btn){
-  apiBtn('/cgi-bin/manage.sh?action=agg_set&n=' + n, btn, function(d){
-    aggMsg(d); loadAgg();
-    /* v660: switch = apply в фоне (~15-25с) — опрашиваем статус */
-    setTimeout(loadAgg, 6000); setTimeout(loadAgg, 12000); setTimeout(loadAgg, 20000);
-    /* v688: apply идёт в фоне — через 18с показать реальный результат (лог) */
-    aggLogInto(18000);
-  }, 240000);
+  if (aggPending) return;
+  aggPending=true;
+  var el=document.getElementById('aggProgress'), start=Date.now();
+  var target=n?'сервер #'+n:'автоматический выбор';
+  document.querySelectorAll('.aggSelect,#aggOnBtn').forEach(function(b){ b.disabled=true; });
+  document.getElementById('aggOffBtn').disabled=false;
+  el.style.color='#58a6ff'; el.textContent='Запускаю проверку: '+target+'…';
+  function finish(msg,ok){
+    aggPending=false; el.textContent=msg; el.style.color=ok?'#3fb950':'#f85149';
+    document.getElementById('aggOnBtn').disabled=false;
+    loadAgg();
+  }
+  var errors={changed:'Список изменился. Выберите сервер повторно.',infra:'Нет связи с интернетом или не запустился Xray.',
+    bind:'Роутер не подтвердил переход на VLESS.',restart:'Не удалось перезапустить Xray.',probe:'После переключения SOCKS не ответил. Возвращена прежняя конфигурация.',
+    rollback:'Не удалось восстановить конфигурацию. Проверьте Xray.',busy:'Агрегатор занят. Повторите выбор.',
+    search:'Пока нет рабочего сервера. Автопоиск продолжится.',unreachable:'Сервер не прошёл проверку. Тоннель не изменён.'};
+  function poll(job){
+    api('/cgi-bin/manage.sh?action=agg_progress&t='+Date.now(),function(p){
+      if (Date.now()-start>360000) return finish('Не удалось подтвердить результат. Проверьте статус и лог.');
+      if (p && p.ok) {
+        if (p.job!==job) return finish('Запущено другое переключение. Статус обновлён.');
+        if (p.phase==='ok') return finish(n?'Подключён сервер #'+n:'Автоматический выбор включён.',true);
+        if (p.phase!=='waiting' && p.phase!=='checking') return finish(errors[p.phase] || 'Переключение не удалось. Проверьте лог.');
+        el.textContent=(p.phase==='waiting'?'Ожидание: ':'Проверяю: ')+target+' · '+Math.round((Date.now()-start)/1000)+' с';
+      } else if (p && p.error==='Операция прервана') return finish(p.error);
+      setTimeout(function(){poll(job);},2000);
+    },8000);
+  }
+  api('/cgi-bin/manage.sh?action='+(n?'agg_set&n='+n+'&rev='+aggRevision:'agg_auto'),function(d){
+    if (!d || !d.ok || !d.job) return finish((d && d.error) || 'Не удалось подтвердить запуск. Обновите страницу.');
+    poll(d.job);
+  });
 }
 /* v661: ручной полный тест одного сервера (кнопка ✓ в строке пула) */
 function aggCheck(n, btn){
