@@ -16,8 +16,12 @@ base='vless://11111111-1111-4111-8111-111111111111@example.org:443?'
 enc=mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 fm='%7B%22tcp%22%3A%5B%7B%22type%22%3A%22header-custom%22%2C%22settings%22%3A%7B%22clients%22%3A%5B%5B%7B%22type%22%3A%22str%22%2C%22packet%22%3A%22a%3Db%26c%22%7D%5D%5D%7D%7D%5D%7D'
 check(){ jq -e ".outbounds[0] | $1" "$VLESS_CONFIG_FILE" >/dev/null; }
-vless_link_parse "${base}encryption=$enc&security=none&fm=$fm#test"
+profile="${base}encryption=$enc&security=none&fm=$fm#test"
+vless_link_parse "$profile"
 check ".settings.encryption==\"$enc\" and .streamSettings.finalmask.tcp[0].settings.clients[0][0].packet==\"a=b&c\" and (.streamSettings|has(\"tlsSettings\")|not)"
+vless_link_parse "$profile" "$work/probe.json" "$AGG_SB_DEEP_PORT"
+jq -e --slurpfile main "$VLESS_CONFIG_FILE" --arg port "$AGG_SB_DEEP_PORT" \
+    '.inbounds[0].port==$port and .outbounds==$main[0].outbounds' "$work/probe.json" >/dev/null
 vless_link_parse "${base}security=tls&fm=header-custom&type=tcp&alpn=h2%2Chttp%2F1.1" "$VLESS_CONFIG_FILE" 10977
 check '.settings.encryption=="none" and .streamSettings.finalmask.tcp[0].type=="header-custom" and .streamSettings.tlsSettings.alpn[1]=="http/1.1"'
 jq -e '.inbounds[0].port=="10977"' "$VLESS_CONFIG_FILE" >/dev/null

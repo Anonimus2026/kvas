@@ -434,6 +434,16 @@ agg_sb_deep(){ # $1=link -> 0 ok, 1 fail, 2 no-xray/curl; _AGG_DEEP_REASON=parse
 	[ "${_ok}" = "1" ]
 }
 
+# Для ML-KEM и FinalMask проверяем сразу через Xray, как при ручном выборе.
+# Успех здесь разрешает только переход к обязательной проверке через SOCKS.
+_agg_before_deep(){
+	local _query=${1%%#*}
+	case "&${_query#*\?}" in
+		*'&encryption=mlkem768x25519plus.'*|*'&fm='[!\&]*) return 0 ;;
+	esac
+	agg_link_tcp "$1"
+}
+
 agg_sb_round(){ # v659/v660: TCP-screening; v669: deep-test перед STANDBY
 	local _t=0 _idx _link _prev _act _st _rc _ok=0 _tested=0 _drc _df _sb
 	# v674: при упавшем WAN TCP-экраньё копит ложные fails по кандидатам → dead
@@ -451,7 +461,11 @@ agg_sb_round(){ # v659/v660: TCP-screening; v669: deep-test перед STANDBY
 		[ -n "${_link}" ] || break
 		_t=$((_t + 1)); _tested=$((_tested + 1))
 		_rc=0
-		agg_link_tcp "${_link}" || _rc=$?
+		if [ "$AGG_SB_DEEP" = 0 ]; then
+			agg_link_tcp "${_link}" || _rc=$?
+		else
+			_agg_before_deep "${_link}" || _rc=$?
+		fi
 		if [ "${_rc}" -eq 0 ]; then
 			# v669: deep-screening: TCP жив ≠ VLESS жив. Провал deep — не ставим
 			# в standby, не метим dead сразу: 3 подряд → agg_count_fail (путь к dead)
@@ -772,7 +786,7 @@ agg_isolated_test(){ # $1=link -> 0 жив / 1 мёртв / 2 infra
 	# v689: TCP-префильтр — закрытый порт отсекается за 1-4с вместо 8-17с deep;
 	# открытый порт ≠ VLESS жив, поэтому deep-тест всё равно выполняется.
 	# Паттерн уже одобрен в standby-скрининге (agg_sb_round).
-	if [ "$2" != manual ]; then agg_link_tcp "$1" || _trc=$?; fi
+	if [ "$2" != manual ]; then _agg_before_deep "$1" || _trc=$?; fi
 	if [ "${_trc}" = "1" ]; then
 		# порт не число / ссылка без host:port — это битая ссылка, а не «закрытый порт»
 		_hp=$(agg_link_hp "$1")
