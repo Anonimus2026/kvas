@@ -18,6 +18,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for folder in ['opt/bin','opt/etc','opt/var/kvas','tmp/kvas_web_tokens','tmp/log']:
         (root/folder).mkdir(parents=True,exist_ok=True)
     (root/'opt/bin/sh').symlink_to(shutil.which('busybox'))
+    if os.environ.get('JQ'):
+        (root/'opt/bin/jq').symlink_to(Path(os.environ['JQ']).resolve())
     (root/'tmp/kvas_web_tokens/test').write_text(str(int(time.time())))
     (root/'opt/etc/kvas.conf').write_text('INFACE_CLI=Proxy21\n')
     (root/'opt/etc/kvas.json').write_text('original')
@@ -48,6 +50,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for _ in range(4):
         s=socket.socket();s.bind(('127.0.0.1',0));ports.append(s)
     port, live, test, closed=[s.getsockname()[1] for s in ports]
+    # Exercise the fallback used when only ifconfig.me (probe 2) responds.
+    first, second = http.server_port, closed
+    if os.environ.get('ONLY_PROBE2') == '1':
+        first, second = second, first
     for s in ports: s.close()
     server={'inbounds':[{'listen':'127.0.0.1','port':port,'protocol':'vless','settings':{'clients':[{'id':uid}],'decryption':'none'}}], 'outbounds':[{'protocol':'freedom'}]}
     (root/'server.json').write_text(json.dumps(server))
@@ -58,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
 AGG_POOL_FILE={pool} AGG_STATE_FILE={root}/state AGG_MANUAL_FILE={root}/saved
 VLESS_CONFIG_FILE={root}/opt/etc/kvas.json XRAY={xray}
 AGG_SB_DEEP_PORT={test} PROXY_LOCAL_IP=127.0.0.1 PROXY_VLESS_PORT={live}
-AGG_PROBE_URL1=http://127.0.0.1:{http.server_port}/ AGG_PROBE_URL2=http://127.0.0.1:{closed}/ AGG_PROBE_URL3=http://127.0.0.1:{closed}/
+AGG_PROBE_URL1=http://127.0.0.1:{first}/ AGG_PROBE_URL2=http://127.0.0.1:{second}/ AGG_PROBE_URL3=http://127.0.0.1:{closed}/
 IP_FILTER='192[.]0[.]2[.]1'
 agg_wan_ok(){{ return 0; }}
 agg_ensure_tcp_tools(){{ return 1; }}

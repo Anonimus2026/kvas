@@ -380,8 +380,8 @@ agg_sb_next(){ # rotate: next candidate idx after SBIDX, skipping active/dead ->
 }
 
 # v669: deep-screening — полный VLESS-тест кандидата БЕЗ переключения активного:
-# временный xray на изолированном порту (AGG_SB_DEEP_PORT), проба socks5h
-# (URL1 → URL3), убийство инстанса. Сам dead НЕ метит — вердикт для standby-слота.
+# временный xray на изолированном порту (AGG_SB_DEEP_PORT), те же пробы
+# socks5h, что у активного тоннеля. Сам dead НЕ метит.
 # v689: человекочитаемая причина отказа изолированного/deep-теста. Раньше все
 # три причины возвращали одинаковый rc=1 («#49 dead (isolated test failed,
 # rc=1)») — при пуле в 156 серверов с «все rc=1» невозможно было понять, мертвы
@@ -389,16 +389,16 @@ agg_sb_next(){ # rotate: next candidate idx after SBIDX, skipping active/dead ->
 # закрыт порт).
 _agg_why(){
 	case "${_AGG_DEEP_REASON:-}" in
-		parse) printf 'parse fail (bad link)' ;;
+		parse) printf 'parse fail (link or Xray config validation)' ;;
 		xray)  printf 'xray start fail' ;;
-		probe) printf 'probe fail (server IP check)' ;;
-		tcp)   printf 'tcp fail (port closed)' ;;
+		probe) printf 'probe fail (curl%s)' "${_AGG_PROBE_CODES:-}" ;;
+		tcp)   printf 'tcp fail (precheck)' ;;
 		*)     printf 'rc=1' ;;
 	esac
 }
 
 agg_sb_deep(){ # $1=link -> 0 ok, 1 fail, 2 no-xray/curl; _AGG_DEEP_REASON=parse|xray|probe
-	local _link="$1" _cfg=/tmp/agg.sbdeep.$$.json _pid _ip _ok=0
+	local _link="$1" _cfg=/tmp/agg.sbdeep.$$.json _pid _ok=0
 	_AGG_DEEP_REASON=""
 	[ -x "${XRAY}" ] || return 2
 	command -v curl >/dev/null 2>&1 || return 2
@@ -412,12 +412,7 @@ agg_sb_deep(){ # $1=link -> 0 ok, 1 fail, 2 no-xray/curl; _AGG_DEEP_REASON=parse
 	_pid=$!
 	sleep 2
 	if kill -0 "${_pid}" 2>/dev/null; then
-		_ip=$(curl -s --connect-timeout 5 --max-time 12 -x "socks5h://127.0.0.1:${AGG_SB_DEEP_PORT}" "${AGG_PROBE_URL1}" 2>/dev/null)
-		echo "${_ip}" | grep -qE "${IP_FILTER}" && _ok=1
-		if [ "${_ok}" = "0" ]; then
-			_ip=$(curl -sk --connect-timeout 5 --max-time 10 -x "socks5h://127.0.0.1:${AGG_SB_DEEP_PORT}" "${AGG_PROBE_URL3}" 2>/dev/null)
-			echo "${_ip}" | grep -qE "${IP_FILTER}" && _ok=1
-		fi
+		_agg_probe_port "$AGG_SB_DEEP_PORT" && _ok=1
 	else
 		# инстанс упал на старте — кандидат мёртв
 		_ok=0
@@ -649,26 +644,31 @@ agg_cfg_test(){ # xray -test on current config
 	"${XRAY}" run -test -c "${VLESS_CONFIG_FILE}" 2>&1 | grep -q "Configuration OK"
 }
 
-# v676: одна попытка пробы (тело старой agg_probe). 0 = жив / 1 = пробы упали
-# при живом WAN (виноваты сервера) / 2 = инфраструктурный отказ (нет WAN).
+# Общая проверка через SOCKS. Не меняет состояние активного тоннеля.
+_agg_probe_port(){
+	local _proxy="socks5h://127.0.0.1:$1" _name _ip _rc
+	_AGG_PROBE_SOURCE='' _AGG_PROBE_CODES=''
+	for _name in probe1 probe2 trace; do
+		case "$_name" in
+			probe1) set -- -s --connect-timeout 5 --max-time 12 -x "$_proxy" "$AGG_PROBE_URL1" ;;
+			probe2) set -- -s --connect-timeout 6 --max-time 12 -x "$_proxy" "$AGG_PROBE_URL2" ;;
+			trace)  set -- -sk --connect-timeout 5 --max-time 10 -x "$_proxy" "$AGG_PROBE_URL3" ;;
+		esac
+		_rc=0
+		_ip=$(curl "$@" 2>/dev/null) || _rc=$?
+		if printf '%s\n' "$_ip" | grep -qE "$IP_FILTER"; then
+			_AGG_PROBE_SOURCE=$_name
+			return 0
+		fi
+		[ "$_rc" != 0 ] || _rc=no_ip
+		_AGG_PROBE_CODES="$_AGG_PROBE_CODES $_name=$_rc"
+	done
+	return 1
+}
+
 _agg_probe_run(){
-	local _ip _src="" _ok=0
-	# v663: socks5h — DNS разрешается ЧЕРЕЗ тоннель, а не локальным DNS роутера
-	# (AdGuard/dnsmasq). Раньше socks5:// + локальный DNS на 2ip.io/ifconfig.me
-	# давал false-negative после рестарта xray → ложный dead → каскад переключений
-	# → fallback на manual при рабочем тоннеле (сайты открывались, пробы падали).
-	_ip=$(curl -s --connect-timeout 5 --max-time 12 -x "socks5h://127.0.0.1:${PROXY_VLESS_PORT}" "${AGG_PROBE_URL1}" 2>/dev/null)
-	echo "${_ip}" | grep -qE "${IP_FILTER}" && { _ok=1; _src=probe1; }
-	if [ "${_ok}" = "0" ]; then
-		_ip=$(curl -s --connect-timeout 6 --max-time 12 -x "socks5h://127.0.0.1:${PROXY_VLESS_PORT}" "${AGG_PROBE_URL2}" 2>/dev/null)
-		echo "${_ip}" | grep -qE "${IP_FILTER}" && { _ok=1; _src=probe2; }
-	fi
-	if [ "${_ok}" = "0" ]; then
-		# v663: третья проба — литеральный IP (Cloudflare trace): не требует DNS ни на
-		# роутере, ни на сервере; работает когда 2ip.io/ifconfig.me недоступны с данного exit
-		_ip=$(curl -sk --connect-timeout 5 --max-time 10 -x "socks5h://127.0.0.1:${PROXY_VLESS_PORT}" "${AGG_PROBE_URL3}" 2>/dev/null)
-		echo "${_ip}" | grep -qE "${IP_FILTER}" && { _ok=1; _src=trace; }
-	fi
+	local _ok=0
+	_agg_probe_port "$PROXY_VLESS_PORT" && _ok=1
 	# v664: результат пробы в state — UI показывает «проба HH:MM ok (probe1)»,
 	# чтобы сравнивать «агрегатор видит живой» vs «сайты не открываются»
 	agg_set PROBE_TS "$(date +%s)"
@@ -680,7 +680,7 @@ _agg_probe_run(){
 		return 2
 	fi
 	agg_set PROBE_OK "${_ok}"
-	agg_set PROBE_SRC "${_src}"
+	agg_set PROBE_SRC "$_AGG_PROBE_SOURCE"
 	[ "${_ok}" = "1" ] && return 0
 	return 1
 }

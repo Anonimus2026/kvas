@@ -128,9 +128,19 @@ _vless_query() {
 
 vless_link_parse() {
     local link=${1%%#*} file=${2:-$VLESS_CONFIG_FILE} port=${3:-$PROXY_VLESS_PORT}
-    local authority query tmp
+    local authority query tmp user endpoint host remote
     case "$link" in vless://*@*:*\?*) ;; *) echo 'Ошибка формата ссылки VLESS' >&2; return 1 ;; esac
     authority=${link%%\?*}; authority=${authority#vless://}; authority=${authority%/}
+    # Штатный jq в Entware собран без Oniguruma (нет capture/gsub).
+    user=${authority%%@*}; endpoint=${authority#*@}
+    host=${endpoint%:*}; remote=${endpoint##*:}
+    case "$user" in ''|*/*) return 1 ;; esac
+    case "$endpoint" in *@*|*/*) return 1 ;; *:*) ;; *) return 1 ;; esac
+    case "$host" in
+        \[?*\]) host=${host#\[}; host=${host%\]} ;;
+        ''|*:*|*\[*|*\]*) return 1 ;;
+    esac
+    case "$remote" in ''|*[!0-9]*) return 1 ;; esac
     query=$(printf '%s\n' "${link#*\?}" | _vless_query) || return 1
     if printf '%s\n' "$query" | grep -qx 'encryption=mlkem768x25519plus'; then
         echo 'Неполный encryption: после mlkem768x25519plus нужны режим, RTT и ключ сервера.' >&2
@@ -138,23 +148,24 @@ vless_link_parse() {
     fi
     mkdir -p "$(dirname "$file")" /tmp/log || return 1
     tmp=$(mktemp "${file}.XXXXXX") || return 1
-    if ! printf '%s\n' "$query" | jq -eRs --arg server "$authority" --arg listen "$PROXY_LOCAL_IP" --arg port "$port" '
+    if ! printf '%s\n' "$query" | jq -eRs --arg user "$user" --arg host "$host" --arg remotePort "$remote" --arg listen "$PROXY_LOCAL_IP" --arg port "$port" '
         def fallback(d): if .==null or .=="" then d else . end;
+        def strip_space: until((startswith(" ") or startswith("\t"))|not; .[1:]) |
+                         until((endswith(" ") or endswith("\t"))|not; .[:-1]);
         def mask:
             if .=="header-custom" then {tcp:[{type:.,settings:{}}]}
             else fromjson | if type=="object" and (has("tcp") or has("udp") or has("quicParams")) then .
                 elif .type=="header-custom" then {tcp:[.]}
                 else error("fm") end end;
-        (split("\n") | map(select(length>0) | capture("^(?<key>[^=]+)=(?<value>.*)$")) | reverse | from_entries) as $q |
-        ($server | capture("^(?<id>[^@/]+)@(?<host>\\[[^]]+\\]|[^:/@]+):(?<port>[0-9]+)$")) as $s |
-        ($s.host | ltrimstr("[") | rtrimstr("]")) as $host |
-        ($s.port|tonumber|select(.>0 and .<=65535)) as $remote |
+        (split("\n") | map(select(length>0) | index("=") as $i |
+            {key:.[:$i],value:.[($i+1):]}) | reverse | from_entries) as $q |
+        ($remotePort|tonumber|select(.>0 and .<=65535)) as $remote |
         ($q.type | fallback("tcp") | if .=="splithttp" then "xhttp" else . end) as $net |
         ($q.encryption | fallback("none")) as $enc |
         ($q.security | fallback(if $enc!="none" and ($q.pbk|fallback(""))=="" then "none" else "reality" end)) as $sec |
         ($q.sni|fallback($host)) as $sni |
         ($q.flow // (if $sec=="reality" and $enc=="none" then "xtls-rprx-vision" else "" end)) as $flow |
-        ($q.alpn|fallback("")|split(",")|map(gsub("^\\s+|\\s+$";"")|select(length>0))) as $alpn |
+        ($q.alpn|fallback("")|split(",")|map(strip_space|select(length>0))) as $alpn |
         ($q.x_padding_bytes|fallback(try ($q.extra|fromjson|.xPaddingBytes) catch null)) as $pad |
         (if $sec=="reality" then {realitySettings:{publicKey:($q.pbk|fallback(error("pbk"))),
             fingerprint:($q.fp|fallback("chrome")),serverName:$sni,shortId:($q.sid//""),spiderX:($q.spx|fallback("/"))}}
@@ -170,7 +181,7 @@ vless_link_parse() {
          routing:{rules:[],domainStrategy:"AsIs"},
          inbounds:[{listen:$listen,port:$port,protocol:"socks",settings:{udp:true}}],
          outbounds:[{tag:"vless",protocol:"vless",
-           settings:({address:$host,port:$remote,id:$s.id,encryption:$enc} +
+           settings:({address:$host,port:$remote,id:$user,encryption:$enc} +
              (if ($net=="tcp" or $net=="raw") and $flow!="" then {flow:$flow} else {} end)),
            streamSettings:({network:$net,security:$sec} + $security + $transport +
              (if ($q.fm|fallback(""))!="" then {finalmask:($q.fm|mask)} else {} end))}]}

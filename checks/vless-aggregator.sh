@@ -1,5 +1,6 @@
 #!/bin/sh
 # From the repository root: XRAY=/path/to/xray busybox ash checks/vless-aggregator.sh
+# Run with Entware-style jq --without-oniguruma first in PATH as well as full jq.
 # Set XRAY_LEGACY to also exercise the pre-flat vnext schema.
 set -e
 src=${1:-opt}
@@ -27,7 +28,13 @@ check '.settings.encryption=="none" and .streamSettings.finalmask.tcp[0].type=="
 jq -e '.inbounds[0].port=="10977"' "$VLESS_CONFIG_FILE" >/dev/null
 vless_link_parse "${base}security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1234&sni=example.org&type=xhttp&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D&path=%2Fx%3Fa%3D1%26b%3D2"
 check '.streamSettings.xhttpSettings.path=="/x?a=1&b=2" and .streamSettings.xhttpSettings.xPaddingBytes=="100-200" and (.settings|has("flow")|not)'
+vless_link_parse "${base%@*}@[2001:db8::1]:443?security=tls&alpn=%20h2%20,%09http%2F1.1&security=none"
+check '.settings.address=="2001:db8::1" and .settings.port==443 and .streamSettings.tlsSettings.alpn==["h2","http/1.1"]'
 cp "$VLESS_CONFIG_FILE" "$work/prev"
+for endpoint in 'example.org' ':443' 'a@b:443' 'a:65536' 'a:0' 'a:xyz' '[::1:443'; do
+    if vless_link_parse "${base%@*}@$endpoint?security=none" 2>/dev/null; then exit 1; fi
+    cmp "$work/prev" "$VLESS_CONFIG_FILE"
+done
 for bad in 'security=tls&fm=%7B' 'encryption=mlkem768x25519plus' 'security=none&encryption=mlkem768x25519plus.native.0rtt.bad' 'security=reality'; do
     if vless_link_parse "$base$bad" 2>/dev/null; then echo "accepted malformed parameters: $bad"; exit 1; fi
     cmp "$work/prev" "$VLESS_CONFIG_FILE"
