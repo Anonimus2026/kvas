@@ -376,10 +376,10 @@ agg_sb_deep(){ # $1=link -> 0 ok, 1 fail, 2 no-xray/curl; _AGG_DEEP_REASON=parse
 	command -v curl >/dev/null 2>&1 || return 2
 	# v671: под-шелл — vless_link_parse делает exit 1 на битой ссылке, раньше это
 	# ВЫХОДИЛО из всего fastprobe-прогона и standby не строился молча
-	( vless_link_parse "${_link}" "${_cfg}" ) >/dev/null 2>&1 || {
+	[ "$AGG_SB_DEEP_PORT" != "$PROXY_VLESS_PORT" ] || return 2
+	( vless_link_parse "${_link}" "${_cfg}" "$AGG_SB_DEEP_PORT" ) >/dev/null 2>&1 || {
 		rm -f "${_cfg}"; _AGG_DEEP_REASON=parse; return 1; }
 	# изолированный socks-порт: в шаблоне ровно один "port": "1097" (inbound socks)
-	sed -i "s/\"port\": \"${PROXY_VLESS_PORT}\"/\"port\": \"${AGG_SB_DEEP_PORT}\"/" "${_cfg}"
 	"${XRAY}" run -c "${_cfg}" >/dev/null 2>&1 &
 	_pid=$!
 	sleep 2
@@ -455,6 +455,10 @@ agg_sb_round(){ # v659/v660: TCP-screening; v669: deep-test перед STANDBY
 			case "${_prev}" in ''|0) : ;; *) [ "${_prev}" != "${_idx}" ] && agg_set STANDBY2 "${_prev}" ;; esac
 			agg_set STANDBY "${_idx}"
 			agg_set "TCP_${_idx}" "$(date +%s)"
+			if [ "$AGG_SB_DEEP" != 0 ]; then
+				agg_set "FAIL_${_idx}" 0
+				agg_set "ALIVE_${_idx}" "$(date +%s)"
+			fi
 			_ok=1
 			# v678: причина fail/success — в agg.last.log (через stdout CGI-прогона)
 			printf 'Aggregator: screening #%s ok -> standby\n' "${_idx}"
@@ -787,19 +791,29 @@ _agg_dns_heal(){
 }
 
 agg_apply_link(){ # $1=idx $2=link -> 0 ok
-	local _bak=/tmp/agg.cfg.$$
+	# Валидация кандидата до записи. ACTIVE меняет вызывающий только после пробы.
+	local _bak="${VLESS_CONFIG_FILE}.prev.$$" _candidate="${VLESS_CONFIG_FILE}.next.$$" _had=0
 	agg_state_init
-	[ -f "${VLESS_CONFIG_FILE}" ] || cp "${VLESS_CONFIG_ORIGINAL_FILE}" "${VLESS_CONFIG_FILE}" 2>/dev/null
-	cp -f "${VLESS_CONFIG_FILE}" "${_bak}" 2>/dev/null
-	if ! agg_parse_cfg "$2"; then
-		cp -f "${_bak}" "${VLESS_CONFIG_FILE}" 2>/dev/null; rm -f "${_bak}"; return 1
+	( vless_link_parse "$2" "$_candidate" ) >/dev/null 2>&1 || return 1
+	if [ -f "$VLESS_CONFIG_FILE" ]; then
+		cp -p "$VLESS_CONFIG_FILE" "$_bak" || { rm -f "$_candidate"; return 1; }
+		_had=1
 	fi
-	if ! agg_cfg_test; then
-		cp -f "${_bak}" "${VLESS_CONFIG_FILE}" 2>/dev/null; rm -f "${_bak}"; return 1
-	fi
-	rm -f "${_bak}"
+	mv -f "$_candidate" "$VLESS_CONFIG_FILE" || { rm -f "$_candidate" "$_bak"; return 1; }
 	agg_xray_restart_quiet
 	sleep 2
+	if ! _agg_probe_run; then
+		printf 'Aggregator: #%s failed live SOCKS probe after apply; restoring previous config\n' "$1"
+		if [ "$_had" = 1 ]; then
+			mv -f "$_bak" "$VLESS_CONFIG_FILE" || return 1
+			agg_xray_restart_quiet
+		else
+			rm -f "$VLESS_CONFIG_FILE"
+		fi
+		return 1
+	fi
+	rm -f "$_bak"
+	printf 'Aggregator: #%s live SOCKS probe OK after apply\n' "$1"
 	agg_tunnel_capture
 	_agg_dns_heal
 	return 0
@@ -829,10 +843,7 @@ agg_ensure_vless(){ # -> 0 if xray binary + config template ready (or created)
 	fi
 	# register vless in interface list (for "vpn set vless" to work)
 	if [ -f /opt/etc/inface_equals ] && ! grep -qE '^(Proxy21|vless|t2s21)\|' /opt/etc/inface_equals 2>/dev/null; then
-		local _n
-		_n=$(grep -c '|' /opt/etc/inface_equals 2>/dev/null || echo 0)
-		[ "${_n}" -gt 0 ] 2>/dev/null || _n=0
-		printf 'Proxy%s|vless|VLESS\n' "${_n}" >> /opt/etc/inface_equals 2>/dev/null || true
+		printf 'Proxy21|vless|VLESS\n' >> /opt/etc/inface_equals 2>/dev/null || true
 	fi
 	return 0
 }
@@ -936,6 +947,12 @@ agg_fastprobe(){
 	return 0
 }
 
+_agg_active_ok(){
+	agg_set "FAIL_$1" 0
+	agg_is_dead "$1" && agg_set "DEAD_$1" 0
+	agg_set "ALIVE_$1" "$(date +%s)"
+}
+
 _agg_fastprobe_body(){
 	local _act _f _now _sbl _prc _psrc
 	agg_set FASTLAST "$(date +%s)"
@@ -946,7 +963,7 @@ _agg_fastprobe_body(){
 	agg_probe || _prc=$?
 	if [ "${_prc}" = "0" ]; then
 		# жив — сбросить счётчик
-		agg_set "FAIL_${_act}" 0
+		_agg_active_ok "$_act"
 		# v686: сервер жив — если тоннель ушёл мимо агрегатора (failover), возвращаем
 		# его: раньше самовосстановление чинило только сервер, тоннель оставался
 		# на чужом интерфейсе (бейдж Aggregator врал, жалоба 1)
@@ -968,6 +985,7 @@ _agg_fastprobe_body(){
 	_f=$(agg_get "FAIL_${_act}"); [ -n "${_f}" ] || _f=0
 	_f=$((_f + 1))
 	agg_set "FAIL_${_act}" "${_f}"
+	printf 'Aggregator: active #%s probe failed (%s/%s)\n' "$_act" "$_f" "$AGG_FAST_FAIL_MAX"
 	if [ "${_f}" -ge "${AGG_FAST_FAIL_MAX}" ]; then
 		# 2+ неудачи подряд → немедленный emergency scan
 		agg_set "DEAD_${_act}" "$(date +%s)"
@@ -1011,6 +1029,7 @@ agg_scan(){ # $1=start [$2=all]
 	_total=$(agg_pool_count)
 	[ "${_total}" -gt 0 ] || return 1
 	_start="$1"
+	[ "$_max" -le "$_total" ] || _max=$_total
 	case "${_start}" in ''|*[!0-9]*) _start=1 ;; esac
 	[ "${_start}" -ge 1 ] && [ "${_start}" -le "${_total}" ] || _start=1
 	_i="${_start}"
@@ -1116,6 +1135,8 @@ agg_emergency(){ # $1=dead active idx: warm standby first, then sequential scan
 		agg_isolated_test "${_link}" || _tr=$?
 		if [ "${_tr}" = "0" ] && agg_apply_link "${_sb}" "${_link}"; then
 			agg_set ACTIVE "${_sb}"
+			agg_set "FAIL_${_sb}" 0
+			agg_set "$_key" 0
 			agg_set STANDBY 0
 			agg_set SBLAST 0   # v659: сразу отскринить новый standby
 			agg_set "ALIVE_${_sb}" "$(date +%s)"   # v672: метка живости для UI
@@ -1124,10 +1145,8 @@ agg_emergency(){ # $1=dead active idx: warm standby first, then sequential scan
 			return 0
 		fi
 		# v674: инфраструктурный отказ — standby НЕ метим dead, выходим
-		if [ "${_tr}" = "2" ]; then
-			agg_set "${_key}" 0
-			return 1
-		fi
+		[ "${_tr}" = "2" ] && return 1
+		[ "${_tr}" = "0" ] && continue  # ошибка применения, не отказ резерва
 		# standby не прошёл изолированный тест — честно пометить dead и очистить слот
 		agg_set "DEAD_${_sb}" "$(date +%s)"
 		agg_set "${_key}" 0
@@ -1174,7 +1193,8 @@ agg_locked(){ # $1=impl func, args...
 		_lts=""; _ltag=""; _lpid=""
 		read -r _lts _ltag _lpid < "${AGG_LOCK}" 2>/dev/null || true
 		_age=$(( $(date +%s) - $(stat -c %Y "${AGG_LOCK}" 2>/dev/null || date +%s) ))
-		if [ "${_age}" -ge 0 ] && [ "${_age}" -lt 600 ]; then
+		if { [ "${_age}" -ge 0 ] && [ "${_age}" -lt 600 ]; } ||
+		   { [ "$_lpid" -gt 0 ] 2>/dev/null && kill -0 "$_lpid" 2>/dev/null; }; then
 			# v662: владелец мёртв (kill -9 / краш / старый формат без pid считаем живым
 			# только если процесс существует) — лок-файл снимаем и работаем
 			if [ -n "${_lpid}" ] && [ "${_lpid}" -gt 0 ] 2>/dev/null && ! kill -0 "${_lpid}" 2>/dev/null; then
@@ -1189,8 +1209,16 @@ agg_locked(){ # $1=impl func, args...
 			rm -f "${AGG_LOCK}"
 		fi
 	fi
-	printf '%s %s %s\n' "$(date +%s)" "${_tag}" "$$" > "${AGG_LOCK}"
-	trap 'agg_lock_release' INT TERM EXIT
+	# cron.1min и cron.15min стартуют одновременно. Публикуем готовый лок атомарно.
+	printf '%s %s %s\n' "$(date +%s)" "${_tag}" "$$" > "${AGG_LOCK}.$$" || return 1
+	if ! ln "${AGG_LOCK}.$$" "$AGG_LOCK" 2>/dev/null; then
+		rm -f "${AGG_LOCK}.$$"
+		printf 'Aggregator: busy: %s\n' "$(agg_lock_tag)"
+		return 1
+	fi
+	rm -f "${AGG_LOCK}.$$"
+	trap 'agg_lock_release' EXIT
+	trap 'exit 1' INT TERM
 	"${_f}" "$@"
 	_rc=$?
 	trap - INT TERM EXIT
@@ -1283,7 +1311,8 @@ _agg_kill_workers(){ # $1=TERM|KILL: убить всех фоновых ворк
 	return 0
 }
 
-agg_cmd_add(){ # $1=link
+agg_cmd_add(){ AGG_LOCK_TAG=add agg_locked _agg_cmd_add "$@"; }
+_agg_cmd_add(){ # $1=link
 	local _link="$1" _n
 	[ -n "${_link}" ] || { printf 'Aggregator: usage: kvas aggregator add vless://...\n'; return 1; }
 	case "${_link}" in vless://*) ;; *) printf 'Aggregator: not a vless:// link\n'; return 1 ;; esac
@@ -1296,7 +1325,8 @@ agg_cmd_add(){ # $1=link
 }
 
 # v652: bulk import — file (one vless:// per line) or stdin
-agg_cmd_addfile(){ # $1=file or '-' for stdin
+agg_cmd_addfile(){ AGG_LOCK_TAG=addfile agg_locked _agg_cmd_addfile "$@"; }
+_agg_cmd_addfile(){ # $1=file or '-' for stdin
 	local _src="${1:-}" _link _added=0 _skipped=0 _before
 	agg_pool_init
 	_before=$(agg_pool_count)
@@ -1327,10 +1357,14 @@ _agg_cmd_del(){ # $1=index
 	_lc=$(agg_get LASTCHECK); [ -n "${_lc}" ] || _lc=0
 	_tmp="${AGG_POOL_FILE}.tmp.$$"
 	awk -v n="${_n}" 'BEGIN{c=0} /^[[:space:]]*#/{print;next} /^[[:space:]]*$/{print;next} {c++; if(c!=n) print}' \
-		"${AGG_POOL_FILE}" > "${_tmp}" 2>/dev/null && mv -f "${_tmp}" "${AGG_POOL_FILE}"
-	rm -f "${_tmp}"
-	# index shift: rebuild state (fail/dead counters belong to old indexes)
-	printf 'ENABLED=%s\nACTIVE=0\nLASTCHECK=%s\n' "${_en}" "${_lc}" > "${AGG_STATE_FILE}"
+		"${AGG_POOL_FILE}" > "${_tmp}" 2>/dev/null || return 1
+	# Удаление после активной строки не должно сбрасывать ACTIVE и запускать скан.
+	awk -F= -v n="$_n" '
+	    function shiftidx(i) {return i==n ? 0 : (i>n ? i-1 : i)}
+	    /^(ACTIVE|STANDBY|STANDBY2|CHECKIDX|SBIDX)=/ {print $1 "=" shiftidx($2+0); next}
+	    $1 ~ /_[0-9]+$/ {i=$1; sub(/^.*_/,"",i); if(i==n) next; sub(/_[0-9]+=/,"_" shiftidx(i+0) "=")}
+	    {print}' "$AGG_STATE_FILE" > "${AGG_STATE_FILE}.$$" && mv -f "$_tmp" "$AGG_POOL_FILE" &&
+	    mv -f "${AGG_STATE_FILE}.$$" "$AGG_STATE_FILE" || return 1
 	printf 'Aggregator: deleted #%s\n' "${_n}"
 	if [ "${_act}" = "${_n}" ] && [ "${_en}" = "1" ]; then
 		# active server removed from pool: move to next alive now
@@ -1339,8 +1373,6 @@ _agg_cmd_del(){ # $1=index
 		else
 			agg_fallback
 		fi
-	elif [ "${_act}" -gt "${_n}" ] 2>/dev/null && [ "${_en}" = "1" ]; then
-		agg_set ACTIVE "$((_act - 1))"
 	fi
 	return 0
 }
@@ -1538,7 +1570,7 @@ agg_status_line(){ # single line for bot/status text
 }
 
 agg_status_json(){ # for Web UI (manage.sh agg_status)
-	local _en=false _act _total _i _link _host _f _d _dead="[" _links="" _first=1 _fails="{" _sb=0 _sb2=0 _sbl=0 _sberr="" _tcp _lk=0 _lkt="" _lka=0 _pok=0 _pts=0 _psrc="" _al _le="" _dts=0
+	local _en=false _act _total _dead _links _fails _sb=0 _sb2=0 _sbl=0 _sberr="" _lk=0 _lkt="" _lka=0 _pok=0 _pts=0 _psrc="" _le=""
 	_en=$(agg_get ENABLED); [ "${_en}" = "1" ] && _en=true || _en=false
 	_act=$(agg_active_idx)
 	_sb=$(agg_get STANDBY); case "${_sb}" in ''|*[!0-9]*) _sb=0 ;; esac
@@ -1570,39 +1602,27 @@ agg_status_json(){ # for Web UI (manage.sh agg_status)
 		_lka=$(agg_lock_age)
 		case "${_lka}" in ''|*[!0-9]*) _lka=0 ;; esac
 	fi
-	_i=1
-	while [ "${_i}" -le "${_total}" ]; do
-		_link=$(agg_pool_get "${_i}")
-		_host=$(printf '%s' "${_link}" | sed 's|^vless://||; s|^[^@]*@||; s|[:/?#].*$||')
-		[ -n "${_host}" ] || _host="?"
-		_host=$(printf '%s' "${_host}" | sed 's/"/./g')
-		_f=$(agg_get "FAIL_${_i}"); [ -n "${_f}" ] || _f=0
-		# v672: метка живости (когда сервер последний раз проходил полный тест/пробу)
-		_al=$(agg_get "ALIVE_${_i}"); case "${_al}" in ''|*[!0-9]*) _al=0 ;; esac
-		# v696: протухшая метка (AGG_ALIVE_TTL) живой не считается
-		_agg_alive_ts "${_al}" || _al=0
-		# v689: дата пометки dead (тег [dead] в UI раньше был без времени)
-		_dts=$(agg_get "DEAD_${_i}"); case "${_dts}" in ''|*[!0-9]*) _dts=0 ;; esac
-		if agg_is_dead "${_i}"; then
-			[ "${_dead}" = "[" ] || _dead="${_dead},"
-			_dead="${_dead}${_i}"
-			[ "${_first}" = "1" ] || _links="${_links},"
-			_links="${_links}{\"n\":${_i},\"host\":\"${_host}\",\"dead\":1,\"fails\":${_f},\"active\":0,\"tcp\":0,\"alive\":${_al},\"dead_ts\":${_dts}}"
-			_first=0
-		else
-			_tcp=$(agg_get "TCP_${_i}"); case "${_tcp}" in ''|*[!0-9]*) _tcp=0 ;; esac
-			[ "${_first}" = "1" ] || _links="${_links},"
-			_links="${_links}{\"n\":${_i},\"host\":\"${_host}\",\"dead\":0,\"fails\":${_f},\"active\":$([ "${_i}" = "${_act}" ] && printf 1 || printf 0),\"tcp\":${_tcp},\"alive\":${_al},\"dead_ts\":0}"
-			_first=0
-		fi
-		if [ "${_f}" != "0" ]; then
-			[ "${_fails}" = "{" ] || _fails="${_fails},"
-			_fails="${_fails}\"${_i}\":${_f}"
-		fi
-		_i=$((_i + 1))
-	done
-	_dead="${_dead}]"
-	_fails="${_fails}}"
+	# Один проход по файлам вместо нескольких grep/sed на каждую строку пула.
+	local _rows _state="$AGG_STATE_FILE"
+	[ -r "$_state" ] || _state=/dev/null
+	_rows=$(awk -v active="$_act" -v now="$(date +%s)" -v ttl="$AGG_ALIVE_TTL" '
+	    FILENAME==ARGV[1] {split($0,a,"="); if(a[2] ~ /^[0-9]+$/) s[a[1]]=a[2]; next}
+	    /^[[:space:]]*(#|$)/ {next}
+	    {
+	        i++; h=$0; sub(/^[^@]*@/,"",h); sub(/[\/?#].*/,"",h); sub(/:[0-9]+$/,"",h)
+	        gsub(/[^a-zA-Z0-9._:\[\]-]/,"",h); if(h=="") h="?"
+	        f=s["FAIL_" i]+0; d=s["DEAD_" i]+0; al=s["ALIVE_" i]+0; tcp=s["TCP_" i]+0
+	        if(d || now-al>ttl) al=0
+	        if(d) {if(dead!="") dead=dead ","; dead=dead i}
+	        if(f) {if(fails!="") fails=fails ","; fails=fails "\"" i "\":" f}
+	        printf "%s{\"n\":%d,\"host\":\"%s\",\"dead\":%d,\"fails\":%d,\"active\":%d,\"tcp\":%.0f,\"alive\":%.0f,\"dead_ts\":%.0f}", (i>1 ? "," : ""),i,h,(d>0),f,(!d && active==i),(d ? 0 : tcp),al,d
+	    }
+	    END {printf "|[%s]|{%s}",dead,fails}' "$_state" "$AGG_POOL_FILE") || return 1
+	_links=${_rows%%|*}
+	_rows=${_rows#*|}
+	_dead=${_rows%%|*}
+	_fails=${_rows#*|}
+
 	# standby слоты валидируем (после purge/remap могут указывать в никуда)
 	[ "${_sb}" -gt "${_total}" ] 2>/dev/null && _sb=0
 	[ "${_sb2}" -gt "${_total}" ] 2>/dev/null && _sb2=0
@@ -1626,8 +1646,8 @@ agg_status_json(){ # for Web UI (manage.sh agg_status)
 # репозитории и PRD остаётся пустой дефолт (поле ввода — Web UI, «Обзор»).
 # Автообновление пула раз в 6 ч при включённом агрегаторе: fetch заменяет пул
 # только на >=1 валидной vless:// ссылки (иначе пул не трогаем), затем отбор
-# до 5 живых (первый живой — в тоннель, если активный пуст/мёртв), мёртвых
-# чистим. Работает ТОЛЬКО при ENABLED=1 (выключенный агрегатор не качает и
+# до 5 живых. Удаление мёртвых — вручную через purge.
+# Автоматически работает ТОЛЬКО при ENABLED=1 (выключенный агрегатор не качает и
 # не тестирует — подтверждено пользователем).
 KVAS_CONF_FILE=${KVAS_CONF_FILE:-/opt/etc/kvas.conf}
 AGG_SUB_SEC=21600           # период автообновления из подписки (6 ч)
@@ -1636,6 +1656,8 @@ AGG_SUB_TEST_MAX=15         # isolated-тестов за один тик отб�
 AGG_SUB_TARGET=5            # сколько живых набрать
 
 agg_sub_url(){ sed -n 's/^AGG_SUB_URL=//p' "${KVAS_CONF_FILE}" 2>/dev/null | head -1; }
+
+_agg_sub_refresh(){ agg_sub_fetch force && agg_sub_select; }
 
 agg_sub_tick(){ # из agg_cron_body (ENABLED=1): fetch по гейту + отбор живых
 	agg_enabled || return 0
@@ -1648,8 +1670,7 @@ agg_sub_tick(){ # из agg_cron_body (ENABLED=1): fetch по гейту + отб
 }
 
 agg_sub_fetch(){ # $1=force -> 0 обновлено / 1 skip / 2 fail (пул не тронут)
-	local _url _now _last _f _n _sub_n _act _act_link _new_act _tmp _lc _en
-	local _osf _old_total _opf _i _l _al _dk _new_pool
+	local _url _now _last _sub_n _tmp
 	_url=$(agg_sub_url)
 	[ -n "${_url}" ] || return 1
 	case "${_url}" in http://*|https://*) ;; *) return 1 ;; esac
@@ -1659,7 +1680,7 @@ agg_sub_fetch(){ # $1=force -> 0 обновлено / 1 skip / 2 fail (пул н
 		[ $((_now - _last)) -ge "${AGG_SUB_SEC}" ] || return 1
 	fi
 	_tmp="/tmp/agg.sub.$$"
-	if ! curl -fsS --max-time 30 "${_url}" -o "${_tmp}" 2>/dev/null; then
+	if ! curl -fsSL --max-redirs 4 --max-time 30 "${_url}" -o "${_tmp}" 2>/dev/null; then
 		rm -f "${_tmp}"
 		agg_set SUBUPDATED "$((_now - AGG_SUB_SEC + AGG_SUB_RETRY_SEC))"
 		agg_set SUBRES "fail:curl"
@@ -1667,7 +1688,13 @@ agg_sub_fetch(){ # $1=force -> 0 обновлено / 1 skip / 2 fail (пул н
 		return 2
 	fi
 	# только vless:// (v680: vmess/trojan не поддерживаются), trim CR, дедуп
-	tr -d '\r' < "${_tmp}" | grep '^vless://' | awk '!seen[$0]++' > "${_tmp}.v" 2>/dev/null
+	if ! grep -q '^[[:space:]]*vless://' "$_tmp"; then
+		tr -d ' \t\r\n' < "$_tmp" | tr '_-' '/+' > "$_tmp.b64"
+		case $(( $(wc -c < "$_tmp.b64") % 4 )) in 2) printf '==' >> "$_tmp.b64" ;; 3) printf '=' >> "$_tmp.b64" ;; esac
+		base64 -d < "$_tmp.b64" > "$_tmp.dec" 2>/dev/null && mv -f "$_tmp.dec" "$_tmp"
+		rm -f "$_tmp.b64" "$_tmp.dec"
+	fi
+	awk '{sub(/^[[:space:]]+/,"");sub(/[[:space:]]+$/,"")} /^vless:\/\/[^@]+@[^?]+:[0-9]+\/?\?/ && !seen[$0]++' "$_tmp" > "$_tmp.v"
 	rm -f "${_tmp}"
 	_sub_n=$(grep -c . "${_tmp}.v" 2>/dev/null); [ -n "${_sub_n}" ] || _sub_n=0
 	if [ "${_sub_n}" -lt 1 ]; then
@@ -1680,119 +1707,57 @@ agg_sub_fetch(){ # $1=force -> 0 обновлено / 1 skip / 2 fail (пул н
 	# ---- v688: мерж вместо замены ----
 	# Новый пул = ссылки подписки + подтверждённо живые из старого пула (ALIVE_*,
 	# не dead) + работающий активный. Метки (ALIVE/TCP/FAIL/SBDF, standby,
-	# CHECKIDX) и глобали state переносятся по ССЫЛКЕ через _agg_state_remap:
+	# CHECKIDX) и глобальные параметры состояния переносятся по ссылке:
 	# раньше fetch затирал state целиком и выбрасывал серверы, которых нет в
 	# новой подписке — «проверенные живые» исчезали после каждого автообновления
 	# (жалоба: «агрегатор должен качать как будто я только добавил, удалив всё
 	# кроме уже проверенных живых и оставшись на активном»).
-	_act=$(agg_active_idx)
-	_act_link=""
-	[ "${_act}" != "0" ] && _act_link=$(agg_pool_get "${_act}")
-	_osf="${AGG_STATE_FILE}.pre.$$"
-	cp -f "${AGG_STATE_FILE}" "${_osf}" 2>/dev/null
-	_old_total=$(agg_pool_count)
-	_opf="${_tmp}.oldlinks"
-	: > "${_opf}"
-	_i=1
-	while [ "${_i}" -le "${_old_total}" ]; do
-		printf '%s\n' "$(agg_pool_get "${_i}")" >> "${_opf}"
-		_i=$((_i + 1))
-	done
-	_new_pool="${_tmp}.pool"
-	{
-		cat "${_tmp}.v"
-		_i=1
-		while [ "${_i}" -le "${_old_total}" ]; do
-			_l=$(sed -n "${_i}p" "${_opf}")
-			if [ -n "${_l}" ] && ! grep -qxF "${_l}" "${_tmp}.v"; then
-				_al=$(agg_get "ALIVE_${_i}")
-				_dk=$(agg_get "DEAD_${_i}")
-				# v696: «подтверждённо живые» — только непросроченные метки (TTL)
-				if _agg_alive_ts "${_al}" && { [ -z "${_dk}" ] || [ "${_dk}" = "0" ]; }; then
-					printf '%s\n' "${_l}"
-				fi
-			fi
-			_i=$((_i + 1))
-		done
-		[ -n "${_act_link}" ] && printf '%s\n' "${_act_link}"
-	} | awk '!seen[$0]++' > "${_new_pool}"
-	mv -f "${_new_pool}" "${AGG_POOL_FILE}"
-	rm -f "${_tmp}.v"
-	_new_act=0
-	if [ -n "${_act_link}" ]; then
-		_new_act=$(grep -nxF "${_act_link}" "${AGG_POOL_FILE}" | head -1 | cut -d: -f1)
-		case "${_new_act}" in ''|*[!0-9]*) _new_act=0 ;; esac
+	# Пул и состояние готовим рядом с целевыми файлами. Один проход по каждому
+	# входу вместо запуска sed/grep и полной перезаписи state на каждую метку.
+	local _pool="${AGG_POOL_FILE}.new.$$" _state="${AGG_STATE_FILE}.new.$$"
+	agg_pool_init
+	agg_state_init
+	if ! (umask 077; awk -v now="$_now" -v ttl="$AGG_ALIVE_TTL" -v pool="$_pool" '
+	    function add(link) {if (link!="" && !(link in idx)) {idx[link]=++count; print link > pool}}
+	    function remap(i) {return idx[old[i]]+0}
+	    FILENAME==ARGV[1] {add($0);next}
+	    FILENAME==ARGV[2] {if ($0 !~ /^[[:space:]]*(#|$)/) old[++n]=$0; next}
+	    index($0,"=") {p=index($0,"="); state[substr($0,1,p-1)]=substr($0,p+1)}
+	    END {
+	        if (!count) exit 1
+	        for(i=1;i<=n;i++) if(state["ALIVE_" i]+0>=now-ttl && state["DEAD_" i]+0==0) add(old[i])
+	        add(old[state["ACTIVE"]]); close(pool)
+	        print "ENABLED=" (state["ENABLED"]==1 ? 1 : 0)
+	        print "ACTIVE=" remap(state["ACTIVE"])
+	        print "LASTCHECK=" (state["LASTCHECK"]+0)
+	        print "SUBUPDATED=" now
+	        print "SUBALIVE=0"
+	        for(k in state) {
+	            if(k ~ /^(ENABLED|ACTIVE|LASTCHECK|SUBUPDATED|SUBALIVE|SUBRES|DEAD_[0-9]+)$/) continue
+	            if(k ~ /^(STANDBY|STANDBY2|CHECKIDX|SBIDX)$/) {
+	                j=remap(state[k]); print k "=" (k=="CHECKIDX" && !j ? 1 : j); continue
+	            }
+	            if(k ~ /_[0-9]+$/) {
+	                i=k; sub(/^.*_/,"",i); j=remap(i); if(!j || state[k]=="") continue
+	                if(k ~ /^ALIVE_/ && state["DEAD_" i]+0) continue
+	                key=k; sub(/[0-9]+$/,j,key); if(seen[key]++) continue
+	                print key "=" state[k]; continue
+	            }
+	            print k "=" state[k]
+	        }
+	    }' "$_tmp.v" "$AGG_POOL_FILE" "$AGG_STATE_FILE" > "$_state") ||
+	   [ ! -s "$_pool" ] || [ ! -s "$_state" ] || ! mv -f "$_pool" "$AGG_POOL_FILE" || ! mv -f "$_state" "$AGG_STATE_FILE"; then
+		rm -f "$_tmp.v" "$_pool" "$_state"
+		printf 'Aggregator: failed to write subscription pool or state\n'
+		return 2
 	fi
-	# база state: ENABLED НЕ форсируем в 1 (v682 — ручной fetch при выключенном
-	# агрегаторе не должен сам включать тоннель)
-	_lc=$(agg_get LASTCHECK); [ -n "${_lc}" ] || _lc=0
-	_en=$(agg_get ENABLED); case "${_en}" in 1) ;; *) _en=0 ;; esac
-	printf 'ENABLED=%s\nACTIVE=%s\nLASTCHECK=%s\nSUBUPDATED=%s\nSUBALIVE=0\n' \
-		"${_en}" "${_new_act}" "${_lc}" "${_now}" > "${AGG_STATE_FILE}"
-	# v688: перенос меток/глобалей из копии старого state
-	_agg_state_remap "${_osf}" "${_opf}"
-	rm -f "${_osf}" "${_opf}"
+	rm -f "$_tmp.v"
 	agg_set SUBRES "ok:${_sub_n}"
-	_n=$(agg_pool_count)
 	printf 'Aggregator: subscription updated: %s vless links, pool -> %s, active #%s kept (old alive markers remapped)\n' \
-		"${_sub_n}" "${_n}" "${_new_act}"
+		"$_sub_n" "$(agg_pool_count)" "$(agg_active_idx)"
 	return 0
 }
 
-# ---- v688: перенос state после замены пула (вызывается из agg_sub_fetch) ----
-# $1 = копия старого state, $2 = файл старых ссылок (строка = старый индекс).
-# Глобальные ключи копируются как есть; ALIVE/TCP/FAIL/SBDF — по новому индексу
-# ссылки; DEAD не переносится (мёртвые в новом пуле не живут); ACTIVE/STANDBY/
-# STANDBY2/CHECKIDX пересчитываются по ссылке.
-_agg_new_idx(){ # $1=старый индекс -> номер ссылки в НОВОМ пуле (0 = ссылки нет)
-	local _l _m
-	_l=$(sed -n "${1}p" "${_agg_old_links}" 2>/dev/null)
-	if [ -z "${_l}" ]; then printf '0'; return 0; fi
-	_m=$(grep -nxF "${_l}" "${AGG_POOL_FILE}" 2>/dev/null | head -1 | cut -d: -f1)
-	case "${_m}" in ''|*[!0-9]*) _m=0 ;; esac
-	printf '%s' "${_m}"
-}
-_agg_state_remap(){ # $1=osf $2=oldlinks
-	local _line _k _v _suf _idx _ni
-	[ -f "$1" ] || return 0
-	_agg_old_links="$2"
-	while IFS= read -r _line || [ -n "${_line}" ]; do
-		case "${_line}" in *=*) ;; *) continue ;; esac
-		_k=${_line%%=*}
-		_v=${_line#*=}
-		case "${_k}" in
-			ENABLED|ACTIVE|LASTCHECK|SUBUPDATED|SUBALIVE) continue ;;
-			STANDBY|STANDBY2)
-				_ni=$(_agg_new_idx "${_v}")
-				agg_set "${_k}" "${_ni}"
-				continue ;;
-			CHECKIDX)
-				_ni=$(_agg_new_idx "${_v}")
-				case "${_ni}" in ''|*[!0-9]*|0) _ni=1 ;; esac
-				agg_set CHECKIDX "${_ni}"
-				continue ;;
-		esac
-		case "${_k}" in
-			*_*)
-				_suf=${_k%_*}
-				_idx=${_k##*_}
-				case "${_idx}" in
-					''|*[!0-9]*) agg_set "${_k}" "${_v}"; continue ;;  # не индексный — глобальный
-				esac
-				[ "${_suf}" = "DEAD" ] && continue    # dead-метки старого пула не переносим
-				_ni=$(_agg_new_idx "${_idx}")
-				[ "${_ni}" != "0" ] && agg_set "${_suf}_${_ni}" "${_v}"
-				continue ;;
-		esac
-		agg_set "${_k}" "${_v}"
-	done < "$1"
-	_agg_old_links=""
-}
-
-# v696: переключение по УЖЕ имеющимся живым (ALIVE_*, свежие метки первыми).
-# Кандидаты тестируются по одному: isolated-тест -> apply -> активация; чужой
-# пул при этом не сканируем (требование: «живых много — работать с имеющимися,
-# обязательно активировать»). Контракт rc: 0 переключились / 1 не вышло / 2 infra.
 _agg_sub_switch_alive(){
 	local _total _i _al _act _cand="" _idx _link _rc _list _max
 	_total=$(agg_pool_count)
@@ -1833,6 +1798,7 @@ _agg_sub_switch_alive(){
 			printf 'Aggregator: infra down during alive-on-hand switch - stopped, nothing marked dead\n'
 			return 2
 		else
+			agg_set "ALIVE_${_idx}" 0
 			agg_count_fail "${_idx}"
 			printf 'Aggregator: #%s alive on hand failed isolated test (%s)\n' "${_idx}" "$(_agg_why)"
 		fi
@@ -1841,7 +1807,8 @@ _agg_sub_switch_alive(){
 }
 
 agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый живой -> тоннель (если active пуст/мёртв)
-	local _total _i _idx _link _have=0 _tests=0 _dead_n=0 _rc _act _need=0 _sw=0 _al _start _iter
+	local _total _i _idx _link _have=0 _tests=0 _rc _act _need=0 _sw=0 _al _start _iter _fresh=' ' _deadline
+	_deadline=$(( $(date +%s) + 45 ))
 	agg_enabled || return 0
 	_total=$(agg_pool_count)
 	[ "${_total}" -gt 0 ] || return 0
@@ -1854,6 +1821,7 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 			_al=$(agg_get "ALIVE_${_i}")
 			if _agg_alive_ts "${_al}"; then
 				_have=$((_have + 1))
+				_fresh="${_fresh}${_i} "
 			elif [ "${_i}" = "${_act}" ]; then
 				_have=$((_have + 1))
 			fi
@@ -1880,6 +1848,10 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 		[ "${_rc}" = "2" ] && return 0
 		[ "${_rc}" = "0" ] && return 0
 		printf 'Aggregator: alive on hand did not pass isolated test - full subscription scan\n'
+		_have=0
+		for _idx in $_fresh; do
+			_agg_alive_ts "$(agg_get "ALIVE_${_idx}")" && _have=$((_have + 1))
+		done
 	fi
 	printf 'Aggregator: subscription scan for alive (%s/%s, up to %s tests)...\n' \
 		"${_have}" "${AGG_SUB_TARGET}" "${AGG_SUB_TEST_MAX}"
@@ -1889,16 +1861,19 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 	_start=$(_agg_rot_start)
 	_i="${_start}"; _iter=0
 	while [ "${_iter}" -lt "${_total}" ] && [ "${_have}" -lt "${AGG_SUB_TARGET}" ] && [ "${_tests}" -lt "${AGG_SUB_TEST_MAX}" ]; do
+		[ "$(date +%s)" -lt "$_deadline" ] || break
 		_iter=$((_iter + 1))
 		_idx="${_i}"; _i=$((_i + 1))
 		[ "${_i}" -gt "${_total}" ] && _i=1
 		[ "${_idx}" = "${_act}" ] && continue   # активного не тестируем
+		case "$_fresh" in *" $_idx "*) continue ;; esac
 		_link=$(agg_pool_get "${_idx}")
 		[ -n "${_link}" ] || continue
 		_tests=$((_tests + 1))
 		_rc=0
 		agg_isolated_test "${_link}" || _rc=$?
 		if [ "${_rc}" = "0" ]; then
+			agg_set "DEAD_${_idx}" 0
 			agg_set "ALIVE_${_idx}" "$(date +%s)"
 			agg_set "FAIL_${_idx}" 0
 			_have=$((_have + 1))
@@ -1919,23 +1894,19 @@ agg_sub_select(){ # набрать AGG_SUB_TARGET живых; первый жи�
 			printf 'Aggregator: infra down during subscription scan - stopped at #%s, nothing marked dead\n' "${_idx}"
 			break
 		else
-			agg_set "DEAD_${_idx}" "$(date +%s)"
-			_dead_n=$((_dead_n + 1))
-			printf 'Aggregator: #%s dead (isolated test failed, %s)\n' "${_idx}" "$(_agg_why)"
+			agg_count_fail "$_idx"
+			printf 'Aggregator: #%s subscription probe failed (%s), retained for retry\n' "$_idx" "$(_agg_why)"
 		fi
 	done
 	# чистка мёртвых из пула (перенос меток выживших по новым индексам)
-	if [ "${_dead_n}" -gt 0 ]; then
-		_agg_cmd_purge
-	fi
 	# v689: следующий старт — после последнего посещённого слота; валидация
 	# на случай, если purge изменил размер пула
 	_total=$(agg_pool_count)
 	case "${_i}" in ''|*[!0-9]*) _i=1 ;; esac
 	[ "${_i}" -ge 1 ] 2>/dev/null && [ "${_i}" -le "${_total}" ] 2>/dev/null || _i=1
 	agg_set CHECKIDX "${_i}"
-	printf 'Aggregator: subscription scan done: alive %s/%s (tests %s, dead removed %s)\n' \
-		"${_have}" "${AGG_SUB_TARGET}" "${_tests}" "${_dead_n}"
+	printf 'Aggregator: subscription scan done: alive %s/%s (tests %s)\n' \
+		"${_have}" "${AGG_SUB_TARGET}" "${_tests}"
 	agg_set SUBALIVE "${_have}"
 	return 0
 }
@@ -2094,8 +2065,7 @@ _agg_cmd_check(){ # $1=optional index|all; no arg -> active probe + dead re-test
 		_prc=0
 		agg_probe || _prc=$?
 		if [ "${_prc}" = "0" ]; then
-			agg_set "FAIL_${_act}" 0
-			agg_set "ALIVE_${_act}" "$(date +%s)"   # v672: метка живости для UI
+			_agg_active_ok "$_act"
 			printf 'Aggregator: active #%s probe ok (alive)\n' "${_act}"
 		elif [ "${_prc}" = "2" ]; then
 			# v674: сеть лежит — ни fail_active, ни dead re-test'ы (все упадут)
@@ -2183,8 +2153,7 @@ _agg_cmd_check_all(){
 		_prc=0
 		agg_probe || _prc=$?
 		if [ "${_prc}" = "0" ]; then
-			agg_set "FAIL_${_act}" 0
-			agg_set "ALIVE_${_act}" "$(date +%s)"
+			_agg_active_ok "$_act"
 			printf 'Aggregator: active #%s alive (probe ok, not re-tested)\n' "${_act}"
 		elif [ "${_prc}" = "2" ]; then
 			# v674: сеть лежит — sweep убил бы ВЕСЬ пул с первой упавшей проверки
@@ -2196,6 +2165,7 @@ _agg_cmd_check_all(){
 			# показывал живых при мёртвом активном без переключения
 			printf 'Aggregator: active #%s probe FAILED (current tunnel not responding) - fail counted\n' "${_act}"
 			agg_enabled && agg_fail_active "${_act}"
+			_act=$(agg_active_idx)
 		fi
 	fi
 	_t0=$(date +%s)
@@ -2305,7 +2275,7 @@ agg_cron_body(){
 		_prc=0
 		agg_probe || _prc=$?
 		if [ "${_prc}" = "0" ]; then
-			agg_set "FAIL_${_act}" 0
+			_agg_active_ok "$_act"
 			# v686: сервер жив — возвращаем тоннель на агрегатор, если он уходил
 			# мимо (см. agg_tunnel_return)
 			agg_tunnel_return

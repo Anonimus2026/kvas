@@ -18,7 +18,8 @@ tmp_file=/opt/tmp/sub_connection
 
 if [ "${1}" = "hook" ]; then
 #	 Действия для подключений PPTP|L2TP, которое подключено к провайдеру
-	 if [[ ${id} =~ 'PPTP|L2TP' ]] && is_cli_iface_global "${id}"; then
+	 if [ "${id#PPTP}" != "$id" ] || [ "${id#L2TP}" != "$id" ]; then
+		[ "$id" != "$(inface_cli)" ] && is_cli_iface_global "$id" || exit 0
 		#	В случае отключения PPTP|L2TP соединения через основной интерфейс
 		#	проще говоря, в случае если подключение к интернету осуществляется
 		#	через PPTP|L2TP соединение и оно прервалось	- ставим флаг, в виде создания файла
@@ -38,18 +39,5 @@ if [ "${1}" = "hook" ]; then
 		esac
 	fi
 
-#	Действия для всех остальных подключений
-	if [ "${id}" = "$(inface_cli)" ]; then
-		case "${layer}-${level}" in
-			"ctrl-disabled" )
-				link_reboot &> /dev/null
-				logger -t "КВАС"  "Соединение ${id} прервано. Правила и таблицы очищены."
-			;;
-			"ctrl-running" )
-				cmd_vpn_iptable_reset &> /dev/null
-#				link_up &> /dev/null
-				logger -t "КВАС"  "Соединение ${id} установлено. Правила и таблицы пересозданы."
-			;;
-		esac
-	fi
+# События самого VPN обрабатывает 100-kvas-vpn.
 fi

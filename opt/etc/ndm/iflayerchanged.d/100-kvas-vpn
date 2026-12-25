@@ -16,7 +16,7 @@
 
 cli_inface="$(inface_cli)"
 
-if [ "${1}" = "hook" ] && echo "${id}" | grep -q "${cli_inface}"; then
+if [ "${1}" = "hook" ] && [ -n "$cli_inface" ] && [ "$id" = "$cli_inface" ]; then
 
 	case "${layer}-${level}" in
 

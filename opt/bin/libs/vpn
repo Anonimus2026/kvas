@@ -702,10 +702,7 @@ cmd_help() {
 #
 # ------------------------------------------------------------------------------------------
 get_value_interface_field() {
-	id_cli_inface=${1}
-	field_name=${2}
-	sleep 1
-	curl -s "${INFACE_REQUEST}" | jq -r '.[] | select(.id=="'"${id_cli_inface}"'") | .'"${field_name}"
+	curl -fsS -m 5 "${INFACE_REQUEST}" | jq -r --arg id "$1" --arg key "$2" '.[] | select(.id==$id) | .[$key] // empty'
 }
 # ------------------------------------------------------------------------------------------
 #
@@ -2209,20 +2206,22 @@ vpn_on() {
 #		Если версия фирменной оболочки равно или больше 4.0,
 #		то применяем механизм iflayerchanged.d, если нет, то ifstatechanged.d
 		hook_dir=$(get_hook_dir)
-		cp "/opt/apps/${APP_NAME}/etc/ndm/${hook_dir}/100-kvas-vpn" "/opt/etc/ndm/${hook_dir}/100-kvas-vpn"
-		chmod +x "/opt/etc/ndm/${hook_dir}/100-kvas-vpn"
+		install_vpn_hook "$hook_dir" || return 1
 
 		state=$(get_value_interface_field "${inface_cli}" state)
 
 		if [ "${state}" = 'down' ]; then
 			curl -s -d '{"up":"true"}' "${INFACE_PART_REQUEST}/${inface_cli}" &> /dev/null
 		fi
-		sleep 2
-#		connected=$(get_value_interface_field "${inface_cli}" connected)
-		connected=$(get_value_interface_field "${inface_cli}" state)
+		connected=$state
+		for retry in 1 2 3; do
+			[ "$connected" = up ] && break
+			sleep 1
+			connected=$(get_value_interface_field "${inface_cli}" state)
+		done
 
 #		if [ "${connected}" = 'no' ]; then
-		if [ "${connected}" = 'down' ]; then
+		if [ "${connected}" != 'up' ]; then
 
 			when_bad "ОШИБКА"
 			error "Возникла ошибка при подключении интерфейса ${inface_entware}!"
@@ -2607,7 +2606,11 @@ update_interface_name_list() {
 	warning "Сохраняйте терпение и спокойствие!"
 	print_line
 
+	local interfaces
+	interfaces=$(curl -fsS -m 5 "$INFACE_REQUEST") || return 1
+	printf '%s' "$interfaces" | jq -e 'length > 0 and (type=="object" or type=="array")' >/dev/null || return 1
 	HOOK_INFACE_FILE=/opt/etc/ndm/$(get_hook_dir)/100-save-inface_entware
+	mkdir -p "${HOOK_INFACE_FILE%/*}" || return 1
 	rm -f "${INFACE_NAMES_FILE}"
 	touch "${INFACE_NAMES_FILE}"
 	# если нет файла по отлавливанию хука
@@ -2615,7 +2618,7 @@ update_interface_name_list() {
 		#	создаем файл
 		cat <<EOF >"${HOOK_INFACE_FILE}"
 #!/bin/sh
-if [ -z "\$(grep "\${id}" "${INFACE_NAMES_FILE}")" ]; then
+if [ -n "\${id}" ] && [ -n "\${system_name}" ] && ! grep -q "^\${id}|" "${INFACE_NAMES_FILE}"; then
 	echo "\${id}|\${system_name}" >> "${INFACE_NAMES_FILE}"
 fi
 exit 0
@@ -2630,7 +2633,7 @@ EOF
 #	types_inface='"OpenVPN","Wireguard","IKE","SSTP","PPPOE","L2TP","CdcEthernet","UsbLte"'
 	# получаем список ID интерфейсов в наличии на роутере через пробел
 	inface_list=$(
-		curl -s "${INFACE_REQUEST}" \
+		printf '%s' "$interfaces" \
 			| jq -r '.[] | select([.type]| inside(['"${types_inface_included}"'])) | select(.defaultgw!=true) | .id' \
 			| tr '\n' ' ' | sed 's/[ ]$//g' \
 	)
@@ -2647,17 +2650,15 @@ EOF
 		# если при ежесекундной проверке интерфейс в файле появится, то ожидание прервётся
 		# если он уже на месте, задержки не будет
 		attempt=15
-		while [[ $attempt -gt 0 ]] && ! $(grep -Fq "${inface_cli}" "${INFACE_NAMES_FILE}"); do
-			sleep 3
+		while [ "$attempt" -gt 0 ] && ! grep -q "^${inface_cli}|" "$INFACE_NAMES_FILE"; do
+			sleep 1
 			attempt=$(( $attempt - 1 ))
 		done
 
-		if [[ $attempt -gt 0 ]]; then
+		if grep -q "^${inface_cli}|" "$INFACE_NAMES_FILE"; then
 			# получаем описание интерфейса
-			description=$(get_value_interface_field "${inface_cli}" description)
-			[ -z "${description}" ] && description=$(get_value_interface_field "${inface_cli}" interface-name)
-			[ -z "${description}" ] && description="${inface_cli}"
-			description=$(echo "${description}" | sed 's|\/|\\/|g')
+			description=$(printf '%s' "$interfaces" | jq -r --arg id "$inface_cli" '.[] | select(.id==$id) | if (.description // "")=="" then .["interface-name"] // .id else .description end' | tr '\r\n|' '   ' | sed 's/ *$//;s/[\\&/]/\\&/g')
+			[ -n "$description" ] || description=$inface_cli
 
 			# Ищем интерфейс PROXY_VLESS_NAME в списке и обновляем его описание 
 			# данное имя (PROXY_VLESS_NAME) дается интерфейсу при его создании и оно уникально, чтобы не спутать его с другими Proxy
@@ -2665,7 +2666,7 @@ EOF
 
 			# вставляем описание в файл /opt/etc/inface_equals
 			[ -n "${description}" ] && \
-				sed -i 's/\('"${inface_cli}"'.*\)/\1|'"${description}"'/' "${INFACE_NAMES_FILE}"
+				sed -i "/^${inface_cli}|/s/$/|${description}/" "${INFACE_NAMES_FILE}"
 		else
 			log_error "Сетевой интерфейс для ${inface_cli} получить не удалось."
 		fi
@@ -2817,35 +2818,29 @@ show_interface_name_list_process(){
 #------------------------------------------------------------------------------------------
 cmd_manual_gateway_set() {
 
-		local _ip=${1}
+		local addr_gateway=$1
 
-		[ -z "${_ip}" ] && {
+		[ -z "${addr_gateway}" ] && {
 			echo -en "${BLUE}Введите адрес шлюза :${NOCL} "
-			read -r addr_gateway 
+			read -r addr_gateway || return 1
 		}
-		
-		echo "${addr_gateway}" | grep -qE "${IP_FILTER}" || { 
+		case "$addr_gateway" in q|Q) return 0 ;; esac
+		printf '%s\n' "$addr_gateway" | grep -qE "^${IP_FILTER}$" || {
 			error "Введен неправильный адрес шлюза!"; 
 			exit 1; 
 		}
 
-		local _inface_gateway=$(/opt/sbin/ip a | grep "${addr_gateway}" | sed 's/.* \(.*\)$/\1/')
+		local _inface_gateway
+		_inface_gateway=$(/opt/sbin/ip a | awk -v ip="$addr_gateway" '$1=="inet" {split($2,a,"/"); if (a[1]==ip) {print $NF; exit}}')
 		
 		[ -z "${_inface_gateway}" ] && { 
 			error "Не удалось найти интерфейс с данным адресом. Проверьте правильность ввода адреса шлюза!"; 
 			exit 1; 
 		}
 
-		if [[ "$addr_gateway" =~ ^[Qq]$ ]] || [[ "$_inface_gateway" =~ ^[Qq]$ ]]; then
-			print_line
-#			Если нажали на q
-			echo -e "${RED}Процедура настройки прервана пользователем!${NOCL}"
-			print_line
-		else
-			ndm_gateway_change ${addr_gateway}
-			switch_vpn_on "${_inface_gateway}" "Gateway"
-			cmd_kvas_init "update"
-		fi
+		ndm_gateway_change "$addr_gateway"
+		switch_vpn_on "${_inface_gateway}" "Gateway"
+		cmd_kvas_init "update"
 
 }
 
@@ -2873,16 +2868,14 @@ create_vless_config(){
 	local vless_link=''
 	while true; do
 		vless_link=''
-		read_value "Ведите ссылку в формате 'vless://[данные]' (q-пропустить, r-повторить):" vless_link
+		read_value "Введите ссылку в формате 'vless://[данные]' (q-пропустить):" vless_link || return 1
 		if [ "${vless_link}" = "q" ] || [ -z "${vless_link}" ]; then
 			echo "Настройка VLESS пропущена."
 			echo "Для настройки позже используйте: kvas vless new"
 			print_line
-			return 0
+			return 1
 		fi
-		[ -f "${VLESS_CONFIG_FILE}" ] || cp "${VLESS_CONFIG_ORIGINAL_FILE}" "${VLESS_CONFIG_FILE}"
-		vless_link_parse "${vless_link}" "${VLESS_CONFIG_FILE}"
-		if [ $? -eq 0 ]; then
+		if vless_link_parse "${vless_link}" "${VLESS_CONFIG_FILE}"; then
 			print_line
 			echo -e "${GREEN}Распарсенные параметры VLESS:${NOCL}"
 			echo -e "  ID:       ${BLUE}$(grep -oP '"id":\s*"\K[^"]+' "${VLESS_CONFIG_FILE}" 2>/dev/null || echo '(не задан)')${NOCL}"
@@ -2896,9 +2889,9 @@ create_vless_config(){
 			echo -e "  ShortID:  ${BLUE}$(grep -oP '"shortId":\s*"\K[^"]+' "${VLESS_CONFIG_FILE}" 2>/dev/null || echo '(не задан / не Reality)')${NOCL}"
 			echo -e "  FP:       ${BLUE}$(grep -oP '"fingerprint":\s*"\K[^"]+' "${VLESS_CONFIG_FILE}" 2>/dev/null || echo '(не задан)')${NOCL}"
 			print_line
-			break
+			return 0
 		fi
-		echo -e "${RED}Ошибка в ссылке. Попробуйте снова (r-повторить, q-пропустить)${NOCL}"
+		echo -e "${RED}Ошибка в ссылке. Попробуйте снова (q-пропустить)${NOCL}"
 	done
 	print_line
 }
@@ -2910,7 +2903,7 @@ start_vless(){
 	[ -f ${VLESS_CONFIG_FILE} ] || create_vless_config
 	# Если ссылка была пропущена — конфига нет, выходим без ошибки
 	[ -f ${VLESS_CONFIG_FILE} ] || { echo "VLESS не настроен. Выполните: kvas vless new"; return 0; }
-	grep -q @ ${VLESS_CONFIG_FILE} && create_vless_config
+	if grep -q '@VLESS_' "${VLESS_CONFIG_FILE}"; then create_vless_config || return 1; fi
 	# Если после повторного запроса конфига всё нет — пропускаем
 	[ -f ${VLESS_CONFIG_FILE} ] || { echo "VLESS не настроен. Выполните: kvas vless new"; return 0; }
 	

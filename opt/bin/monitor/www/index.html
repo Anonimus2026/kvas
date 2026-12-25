@@ -821,12 +821,14 @@ function api(url, cb, timeoutMs) {
   fetch(u, { signal: ctrl.signal }).then(function(r){return r.json()}).then(function(d){ clearTimeout(t); cb(d); }).catch(function(e){ clearTimeout(t); cb({error:e.message}); });
 }
 
-function apiBtn(url, btn, cb, timeoutMs) {
+function apiBtn(url, btn, cb, timeoutMs, body) {
   loadingBtn(btn, true);
   var u = url.indexOf('?') > -1 ? url + '&token=' + AUTH_TOKEN : url + '?token=' + AUTH_TOKEN;
   var ctrl = new AbortController();
   var t = setTimeout(function(){ ctrl.abort(); }, timeoutMs || 60000);
-  fetch(u, { signal: ctrl.signal }).then(function(r){return r.json()}).then(function(d){ clearTimeout(t); loadingBtn(btn, false); cb(d); }).catch(function(e){ clearTimeout(t); loadingBtn(btn, false); cb({error:e.message}); });
+  var opts = { signal: ctrl.signal };
+  if (body !== undefined) { opts.method = 'POST'; opts.body = body; }
+  fetch(u, opts).then(function(r){return r.json()}).then(function(d){ clearTimeout(t); loadingBtn(btn, false); cb(d); }).catch(function(e){ clearTimeout(t); loadingBtn(btn, false); cb({error:e.message}); });
 }
 
 function doAuth() {
@@ -2318,11 +2320,11 @@ function aggAdd(btn){
   var inp = document.getElementById('aggLink');
   var v = inp ? inp.value.trim() : '';
   if (!v) { aggMsg({error: 'Введите vless:// ссылку'}); return; }
-  apiBtn('/cgi-bin/manage.sh?action=agg_add&link=' + encodeURIComponent(v), btn, function(d){
+  apiBtn('/cgi-bin/manage.sh?action=agg_add', btn, function(d){
     aggMsg(d);
     if (d && d.ok && inp) inp.value = '';
     loadAgg();
-  }, 120000);
+  }, 120000, v);
 }
 /* v652: bulk import from .txt file (one vless:// per line) */
 function aggAddFile(){
@@ -2461,6 +2463,7 @@ function aggLog(btn){
     e.style.border = '1px solid #30363d';
     e.style.color = '#c9d1d9';
     e.textContent = newestFirst(d.log) || '(лог пуст)';
+    e.scrollTop = 0;
   }, 30000);
 }
 /* v688: реальный результат ФОНОВОЙ операции — через delay показываем лог
@@ -2745,6 +2748,7 @@ function loadKvasLog(type) {
   api('/cgi-bin/manage.sh?action=kvas_log&type=' + type, function(d) {
     if (d.ok) {
       el.textContent = newestFirst(d.log) || 'лог пуст';
+      el.scrollTop = 0;
     } else {
       el.textContent = 'Ошибка: ' + (d.error || 'неизвестная');
     }
@@ -3078,7 +3082,7 @@ function vlessNew(btn) {
   loadingBtn(btn, true);
   // CGI только запускает задачу в фоне и отвечает сразу — результат опрашиваем через vpn_progress.
   // Это исключает обрыв соединения таймаутом httpd («Failed to fetch»).
-  fetch('/cgi-bin/manage.sh?action=vless_new&token=' + AUTH_TOKEN + '&link=' + encodeURIComponent(link))
+  fetch('/cgi-bin/manage.sh?action=vless_new&token=' + AUTH_TOKEN, {method:'POST', body:link})
     .then(function(r){ return r.text(); }).then(function(t){
       try { var d = JSON.parse(t); } catch(e) { d = { error: 'JSON parse error' }; }
       if (d.ok && d.pending) { vpnPoll('vless', 0, btn, 'Настройка VLESS'); return; }

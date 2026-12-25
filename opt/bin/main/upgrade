@@ -207,6 +207,14 @@ set_escapes
 
 #--------------------------------------------------------------------------------------------------------------
 # Выбор репозитория для обновлений
+if ! curl --version >/dev/null 2>&1; then
+	print_error 'Не запускается curl. Проверьте curl --version и совместимость пакетов curl и libcurl в Entware.'
+	exit 1
+fi
+if ! jq --version >/dev/null 2>&1; then
+	print_error 'Не запускается jq. Проверьте пакет jq в Entware.'
+	exit 1
+fi
 print_line
 echo -e "${GREEN}Выберите источник обновлений:${NOCL}"
 echo -e "  ${YELLOW}1.${NOCL} Anonimus2026/kvas (рекомендуется)"
@@ -226,8 +234,15 @@ package_url=$(curl -s --max-time 20 -H "Accept: application/vnd.github.v3+json" 
 	| awk -F'beta-10-' '{ split($2, a, "_"); if (a[1] ~ /^[0-9]+$/) print a[1] "\t" $0 }' \
 	| sort -n | tail -1 | cut -f2)
 if [ -z "${package_url}" ]; then
-	package_url=$(curl -s --max-time 20 -H "Accept: application/vnd.github.v3+json" "${release_url}/latest" 2>/dev/null | jq -r '[.assets[]?.browser_download_url] | sort | .[-1]' 2>/dev/null | tr -d " \n\r")
+	package_url=$(curl -s --max-time 20 -H "Accept: application/vnd.github.v3+json" "${release_url}/latest" 2>/dev/null | jq -r '
+		[.assets[]?.browser_download_url | select(test("/kvas_.*_all[.]ipk$"))]
+		| sort_by((capture("-(?<build>[0-9]+)_all[.]ipk$").build | tonumber) // 0, .)
+		| last // empty' 2>/dev/null)
 fi
+case "$package_url" in
+	https://*/kvas_*_all.ipk) ;;
+	*) print_error 'GitHub не вернул ссылку на пакет КВАС. Проверьте подключение и доступ к GitHub API.'; exit 1 ;;
+esac
 package_name=$(get_package_name "${package_url}")
 
 print_line	
@@ -404,7 +419,7 @@ fi
 rm -f "$_upg_awg_env"
 
 connect_home_nets(){
-	/opt/sbin/ip a | grep global | grep -v br0 | grep -qE br[1-9] && {
+	/opt/sbin/ip a | grep global | grep -v br0 | grep -qE 'br[1-9]' && {
 		clear
 		kvas vpn net add
 	}

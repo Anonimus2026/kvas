@@ -310,18 +310,10 @@ print_devices_json() {
 	fi
 
 	# Sort and add status/activity
-	echo "$_kvas_list" | while IFS='|' read -r _kvas_ip _kvas_name; do
-		# Build sort key: zero-padded IP or name
-		_kvas_o1=$(echo "$_kvas_ip" | cut -d. -f1)
-		_kvas_o2=$(echo "$_kvas_ip" | cut -d. -f2)
-		_kvas_o3=$(echo "$_kvas_ip" | cut -d. -f3)
-		_kvas_o4=$(echo "$_kvas_ip" | cut -d. -f4)
-		_kvas_sortkey=$(printf "%03d.%03d.%03d.%03d" "$_kvas_o1" "$_kvas_o2" "$_kvas_o3" "$_kvas_o4")
-		if [ "$_kvas_sort" = "name" ]; then
-			_kvas_sortkey="$(echo "$_kvas_name" | tr '[:upper:]' '[:lower:]')|$_kvas_sortkey"
-		fi
-		printf "%s|%s|%s\n" "$_kvas_sortkey" "$_kvas_ip" "$_kvas_name"
-	done | sort | while IFS='|' read -r _kvas_sk _kvas_ip _kvas_name; do
+	printf '%s\n' "$_kvas_list" | awk -F'|' -v mode="$_kvas_sort" '
+		NF>=2 && split($1,a,/[.]/)==4 {
+			printf "%s|%03d.%03d.%03d.%03d|%s\n", (mode=="name" ? tolower($2) : ""), a[1],a[2],a[3],a[4],$0
+		}' | sort -t '|' -k1,1 -k2,2 | cut -d '|' -f3- | while IFS='|' read -r _kvas_ip _kvas_name; do
 		[ -z "$_kvas_ip" ] && continue
 		local _kvas_active="false"
 		device_has_activity "$_kvas_ip" && _kvas_active="true"

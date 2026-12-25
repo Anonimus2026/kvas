@@ -58,7 +58,7 @@ done
 M=$(echo "$R" | awk '{print $1}')
 P=$(echo "$R" | awk '{print $2}')
 S=$(echo "$P" | sed 's/[?#].*//')
-log "request method=${M:-unknown} path=${P:-/} content-length=${CL:-0}"
+log "request method=${M:-unknown} path=${S:-/} content-length=${CL:-0}"
 
 if echo "$S" | grep -q '^/cgi-bin/'; then
     Q="${P#*\?}"
@@ -71,7 +71,7 @@ if echo "$S" | grep -q '^/cgi-bin/'; then
         # Для POST: пишем body в временный файл, потом передаём через stdin
         if [ "$M" = "POST" ] && [ -n "$CL" ] && [ "$CL" -gt 0 ] 2>/dev/null; then
             # POST: создаём временный файл с body, передаём через переменную
-            _post_file="/tmp/kvas_post_body_$$"
+            _post_file=$(mktemp /tmp/kvas_post_body_XXXXXX) || exit 1
             head -c "$CL" > "$_post_file" 2>/dev/null
             printf "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
             export KVAS_POST_BODY="$_post_file"
@@ -81,7 +81,7 @@ if echo "$S" | grep -q '^/cgi-bin/'; then
             printf "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
             "$X"
         fi
-        log "cgi ok script=$X query=${Q:-<empty>}"
+        log "cgi ok script=$X"
     else
         log "cgi missing script=$X"
         printf "HTTP/1.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":\"script not found\"}"

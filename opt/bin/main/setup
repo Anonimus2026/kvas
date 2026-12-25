@@ -153,15 +153,15 @@ cmd_pause_kvas(){
 		[ -f /opt/etc/ndm/iflayerchanged.d/kvas-ips-reset ] && {
 			mv /opt/etc/ndm/iflayerchanged.d/kvas-ips-reset ${KVAS_BACKUP_PATH}/kvas-ips-reset-layer
 		}
-		[ -f /opt/etc/ndm/ifstatechanged.d/kvas-ips-reset ] && {
+		[ -f /opt/etc/ndm/ifstatechanged.d/100-kvas-vpn ] && {
 			mv /opt/etc/ndm/ifstatechanged.d/100-kvas-vpn ${KVAS_BACKUP_PATH}/100-kvas-vpn-state
 		}
 		[ -f /opt/etc/ndm/netfilter.d/100-proxy-redirect ] && {
 			mv /opt/etc/ndm/netfilter.d/100-proxy-redirect ${KVAS_BACKUP_PATH}/100-proxy-redirect 
 		}
-		[ -f /opt/etc/ndm/netfilter.d/100-vpn-mark ] && {
+		if [ -f /opt/etc/ndm/netfilter.d/100-vpn-mark ]; then
 			mv /opt/etc/ndm/netfilter.d/100-vpn-mark ${KVAS_BACKUP_PATH}/100-vpn-mark
-		}
+		fi
 	} &> /dev/null && when_ok "УСПЕШНО" || when_bad "C ОШИБКАМИ"
 }
 
@@ -194,8 +194,8 @@ cmd_unpause_kvas(){
 	ready "Восстанавливаем работу Кваса после паузы..."
 	{
 		#  Восстанавливаем из архива файлы механизма ndm
-		[ -f ${KVAS_BACKUP_PATH}/100-kvas-vpn-layer ] && {
-			mv ${KVAS_BACKUP_PATH}/100-kvas-vpn-layer /opt/etc/ndm/iflayerchanged.d/100-kvas-vpn 
+		[ -f "${KVAS_BACKUP_PATH}/kvas-ips-reset-layer" ] && {
+			mv "${KVAS_BACKUP_PATH}/kvas-ips-reset-layer" /opt/etc/ndm/iflayerchanged.d/kvas-ips-reset
 		}
 		[ -f ${KVAS_BACKUP_PATH}/100-kvas-vpn-layer ] && {
 			mv ${KVAS_BACKUP_PATH}/100-kvas-vpn-layer /opt/etc/ndm/iflayerchanged.d/100-kvas-vpn 
@@ -633,7 +633,7 @@ cmd_install(){
 
 	[ -d "/opt/etc/ndm/iflayerchanged.d" ] || mkdir -p /opt/etc/ndm/iflayerchanged.d
 	hook_dir=$(get_hook_dir); home_dir=/opt/apps/kvas
-	ln -sf "${home_dir}/etc/ndm/${hook_dir}/100-kvas-vpn" "/opt/etc/ndm/${hook_dir}/100-kvas-vpn"
+	install_vpn_hook "$hook_dir" || return 1
 	ln -sf "${home_dir}/etc/ndm/iflayerchanged.d/kvas-ips-reset" "/opt/etc/ndm/iflayerchanged.d/kvas-ips-reset"
 	ln -sf "${home_dir}/etc/ndm/ifcreated.d/kvas-iface-add" "/opt/etc/ndm/ifcreated.d/kvas-iface-add"
 	ln -sf "${home_dir}/etc/ndm/ifdestroyed.d/kvas-iface-del" "/opt/etc/ndm/ifdestroyed.d/kvas-iface-del"

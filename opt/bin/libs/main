@@ -34,7 +34,7 @@ IPSET_TABLE2_NAME=KVAS_LIST2
 SSR_NAME=ss-redir
 SSR_CMD=/opt/bin/${SSR_NAME}
 # ssr_run()(/opt/bin/sslocal --protocol redir -c /opt/etc/shadowsocks.json ${@}) )
-ssr_run(){ /opt/bin/ss-redir -c /opt/etc/shadowsocks.json ${@} ;}
+ssr_run(){ /opt/bin/ss-redir -c /opt/etc/shadowsocks.json "$@" ;}
 
 save_iptables(){ /opt/sbin/iptables-save "$@"; }
 
@@ -398,12 +398,25 @@ backup_copy(){
 
 get_firmware_version(){
 #	номер версии фирменной Keenetic ОС
-	curl -s localhost:79/rci/show/version | jq '.title' | sed 's/["a-zA-Z]//g'
+	curl -fsS -m 5 localhost:79/rci/show/version | jq -r '.title // "" | match("[0-9]+(\\.[0-9]+)+").string'
 }
 
 get_hook_dir(){
 #	Получаем директорию текущего механизма обработки состояний подключений
-	get_firmware_version | grep -q '^4\.' && echo "iflayerchanged.d" ||  echo "ifstatechanged.d"
+	local version=$(get_firmware_version)
+	if [ "${version%%.*}" -ge 4 ] 2>/dev/null; then echo iflayerchanged.d; else echo ifstatechanged.d; fi
+}
+
+install_vpn_hook(){
+	local dir=$1 other=ifstatechanged.d
+	case "$dir" in
+		ifstatechanged.d) other=iflayerchanged.d ;;
+		iflayerchanged.d) ;;
+		*) return 1 ;;
+	esac
+	mkdir -p "/opt/etc/ndm/$dir" &&
+	ln -sf "/opt/apps/kvas/etc/ndm/$dir/100-kvas-vpn" "/opt/etc/ndm/$dir/100-kvas-vpn" &&
+	rm -f "/opt/etc/ndm/$other/100-kvas-vpn"
 }
 
 is_os_below_4_2() {
@@ -748,8 +761,12 @@ reset_connection() {
 	inface_cli=${1}
 	time_delay=${2}
 	# получаем текущее состояние инф-са для возвращения его к исходному состоянию
-	state=$(curl -s "${INFACE_REQUEST}" | jq -r '.[] | select(.id=="'"${inface_cli}"'") | .state')
-	isp_state=$(curl -s "${INFACE_REQUEST}" | jq -r '.[] | select(.defaultgw==true and .global==true) | .state')
+	[ -n "$inface_cli" ] || return 1
+	local snapshot
+	snapshot=$(curl -fsS -m 5 "${INFACE_REQUEST}") || return 1
+	state=$(printf '%s' "$snapshot" | jq -r --arg id "$inface_cli" '.[] | select(.id==$id) | .state')
+	case "$state" in up|down) ;; *) return 1 ;; esac
+	isp_state=$(printf '%s' "$snapshot" | jq -r '.[] | select(.defaultgw==true and .global==true) | .state')
 	if echo "${isp_state}" | grep -q down ; then
 		reset_ISP_connection || {
 			error "Проверьте соединение с провайдером и/или настройки DNS."
@@ -1344,7 +1361,7 @@ read_value() {
 
 	while true; do
 		echo -en "${BLUE}${header}${NOCL} [Q-выход]  "
-		if [ "${type}" = 'password' ]; then read -rs value; else read -r value; fi
+		if [ "${type}" = 'password' ]; then read -rs value || return 1; else read -r value || return 1; fi
 		if [ -z "${value}" ]; then
 				echo
 				print_line
@@ -1368,7 +1385,7 @@ read_value() {
 				echo -e "${RED}Попробуйте ввести его снова...${NOCL}"
 				print_line
 		else
-				eval "${2}=\"${value}\""
+				eval "${2}=\$value"
 				break
 		fi
 	done

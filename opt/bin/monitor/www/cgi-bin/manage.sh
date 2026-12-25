@@ -34,6 +34,20 @@ json_ok()    { printf '{"ok":true,"msg":"%s"}\n' "$(json_str "$1")"; exit 0; }
 
 urldecode() { echo "$1" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' | xargs -0 printf; }
 
+# POST передаёт исходную ссылку целиком, включая длинные encryption и fm.
+# Старые страницы по-прежнему отправляют URL-кодированное поле link.
+vless_input() {
+	if [ "$REQUEST_METHOD" = POST ]; then
+		[ -s "$KVAS_POST_BODY" ] || return 1
+		cat "$KVAS_POST_BODY"
+	else
+		case "&$QUERY_STRING" in
+			*'&link='*) local raw=${QUERY_STRING##*link=}; urldecode "${raw%%&*}" ;;
+			*) return 1 ;;
+		esac
+	fi
+}
+
 # ---------------- parental helpers ----------------
 PARENTAL_TMP=/opt/etc/adblock/temporary.list
 PARENTAL_D_DIR=/opt/etc/adblock/parental.d
@@ -730,9 +744,7 @@ main() {
 			;;
 		agg_add)
 			check_token "$token"
-			_agg_link=$(echo "$QUERY_STRING" | sed 's/.*link=//; s/&.*//')
-			[ "${_agg_link}" = "$QUERY_STRING" ] && _agg_link=""
-			_agg_link=$(urldecode "${_agg_link}")
+			_agg_link=$(vless_input)
 			[ -n "${_agg_link}" ] || json_error "link required"
 			_out=$(. /opt/apps/kvas/bin/libs/aggregator 2>/dev/null; agg_cmd_add "${_agg_link}" 2>&1); _rc=$?
 			[ "${_rc}" -eq 0 ] && json_ok "${_out}" || json_error "${_out}"
@@ -769,7 +781,7 @@ main() {
 			# наполняет пул (agg_sub_select защищён: тоннель не переключает),
 			# далее «Включить агрегатор» проходит без ручной ссылки
 			check_token "$token"
-			sh -c '. /opt/apps/kvas/bin/libs/aggregator 2>/dev/null || exit 0; _t0=$(date +%s); agg_wait_lock 120 || exit 1; agg_abort_check "${_t0}" || { echo "Aggregator: aborted (Off pressed while waiting)"; exit 1; }; agg_sub_fetch force && agg_sub_select' \
+			sh -c '. /opt/apps/kvas/bin/libs/aggregator 2>/dev/null || exit 0; _t0=$(date +%s); agg_wait_lock 120 || exit 1; agg_abort_check "${_t0}" || { echo "Aggregator: aborted (Off pressed while waiting)"; exit 1; }; AGG_LOCK_TAG=subfetch agg_locked _agg_sub_refresh' \
 				</dev/null 2>&1 | /opt/apps/kvas/bin/main/tsfilter > /opt/var/kvas/agg.last.log &
 			json_ok "Aggregator: subscription fetch started (waits if busy), then press On to enable (log: /opt/var/kvas/agg.last.log)"
 			;;
@@ -1339,10 +1351,7 @@ ${_top}"
 			;;
 		vless_new)
 			check_token "$token"
-			# link= идёт последним в QUERY_STRING (token перед ним)
-			_link=$(echo "$QUERY_STRING" | sed 's/.*link=//')
-			# URL-decode
-			_link=$(echo "$_link" | sed 's/+/ /g; s/%/\\x/g' | xargs -0 printf 2>/dev/null)
+			_link=$(vless_input)
 			[ -z "$_link" ] && json_error "link required"
 			# Фоновый запуск: CGI отвечает сразу, результат опрашивается через vpn_progress.
 			# Иначе CGI-таймаут httpd обрывает соединение («Failed to fetch» в браузере).

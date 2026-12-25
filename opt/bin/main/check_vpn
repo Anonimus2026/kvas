@@ -9,6 +9,7 @@ get_config_value(){
 # порт берём из env.sh сервиса, дефолт — если файл недоступен
 proxy_probe_port(){
         case "${1}" in
+                Proxy21) printf 1097; return 0 ;;
                 Proxy41) _f=/opt/apps/kvas/hysteria/etc/conf/env.sh; _d=10808 ;;
                 Proxy42) _f=/opt/apps/kvas/awg/etc/conf/env.sh;      _d=10818 ;;
                 *) return 1 ;;
@@ -21,7 +22,8 @@ proxy_probe_port(){
 # v674: проба тоннеля через локальный socks (0 = жив)
 test_proxy_connection(){
         [ -n "${1}" ] || return 1
-        curl -s -m 5 --connect-timeout 4 -x "socks5h://127.0.0.1:${1}" https://api.ipify.org >/dev/null 2>&1
+        curl -fs -m 5 --connect-timeout 4 -x "socks5h://127.0.0.1:${1}" https://api.ipify.org >/dev/null 2>&1 ||
+        curl -fs -m 5 --connect-timeout 4 -x "socks5h://127.0.0.1:${1}" https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
 }
 
 get_current_entware_vpn_interface() {
@@ -146,7 +148,7 @@ _tg_probe_state(){
 		fi
 	else
 		case "${CLI_INTERFACE}" in
-			Proxy41|Proxy42)
+			Proxy21|Proxy41|Proxy42)
 				# v674: connected у прокси всегда "no" — состояние тоннеля по socks-пробе
 				if test_proxy_connection "$(proxy_probe_port "${CLI_INTERFACE}")" ; then
 					echo ok
@@ -190,12 +192,16 @@ test_connection(){
 #        	если соединение отлично от ssr и его состояния: state и link отличны от up,
 #        	а состояние флага connected отлично от состояния yes, то vpn соединение перезапускаем
 			case "${CLI_INTERFACE}" in
-				Proxy41|Proxy42)
+				Proxy21|Proxy41|Proxy42)
 					# v674: у прокси-интерфейсов RCI connected ВСЕГДА "no" — каждые
 					# 5 мин check_vpn делал down/up рабочего тоннеля. Вместо bounce —
 					# проба локального socks-порта: жив — молчим, мёртв — перезапуск.
 					# v690: bounce только со 2-й неудачи подряд (см. _cv_fail_count)
-					if ! test_proxy_connection "$(proxy_probe_port "${CLI_INTERFACE}")" ; then
+					# За активный VLESS отвечает fastprobe. Не сбрасывать интерфейс параллельно.
+					if [ "$CLI_INTERFACE" = Proxy21 ] && grep -qx 'ENABLED=1' "$AGG_STATE_FILE" 2>/dev/null &&
+					   grep -q '^ACTIVE=[1-9]' "$AGG_STATE_FILE" 2>/dev/null; then
+						_cv_fail_reset
+					elif ! test_proxy_connection "$(proxy_probe_port "${CLI_INTERFACE}")" ; then
 						if _cv_fail_count; then
 							restart_vpn_connection
 						fi

@@ -5,7 +5,7 @@
 # его инфраструктура) ИЛИ failover включён (vless — канал проверок/возврата).
 if [ "$1" = "start" ] && [ -f /opt/var/kvas/svc.vless.disabled ]; then
 	_ag=0
-	[ -f /opt/etc/kvas.aggregator ] && grep -q '^ENABLED=1' /opt/etc/kvas.aggregator 2>/dev/null && _ag=1
+	grep -q '^ENABLED=1$' /opt/var/kvas/aggregator.state 2>/dev/null && _ag=1
 	[ -f /opt/etc/kvas-failover-enabled ] && _ag=1
 	if [ "${_ag}" != "1" ]; then
 		echo "VLESS выключен пользователем — автозапуск пропущен (включите: старт в вебе или kvas vpn set)"
@@ -13,6 +13,7 @@ if [ "$1" = "start" ] && [ -f /opt/var/kvas/svc.vless.disabled ]; then
 	fi
 fi
 
+case "$1" in start|restart) mkdir -p /tmp/log || exit 1 ;; esac
 ENABLED=yes
 PROCS=/opt/sbin/xray
 ARGS=" run -config /opt/etc/xray/kvas.json "

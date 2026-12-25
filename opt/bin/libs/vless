@@ -106,325 +106,88 @@ api_get_query(){
 
 }
 
+# Разделяем параметры до декодирования: %26 и %3D внутри fm — данные.
+# На вход jq поступают строки key=value, весь JSON формирует сам jq.
+_vless_query() {
+    LC_ALL=C awk -F '&' '
+    function decode(s,    p,h,n,out) {
+        gsub(/\+/, " ", s)
+        while (match(s, /%[[:xdigit:]][[:xdigit:]]/)) {
+            p=RSTART; h=toupper(substr(s,p+1,2))
+            n=16*(index(hex,substr(h,1,1))-1)+index(hex,substr(h,2,1))-1
+            if (n==0) exit 1
+            out=out substr(s,1,p-1) ((n==10 || n==13) ? " " : sprintf("%c",n))
+            s=substr(s,p+3)
+        }
+        return out s
+    }
+    BEGIN {hex="0123456789ABCDEF"}
+    NR!=1 {exit 1}
+    {for(i=1;i<=NF;i++) if ($i ~ /^[a-zA-Z0-9_]+=/) print decode($i)}'
+}
+
 vless_link_parse() {
-#-------------------------------------------------------------------------------
-#
-#	Функция парсит параметры из ссылки
-#
-#-------------------------------------------------------------------------------
-
-    local link="$1"
-    local tag=$(echo "$link" | sed 's|^vless://||')
-    local _vless_file=${2:-$VLESS_CONFIG_FILE}
-
-    # парсим параметры из ссылки vless://
-    # Сначала убираем фрагмент #name
-    tag=$(echo "${tag}" | sed 's/#.*//')
-
-    local vless_id=$(echo "${tag}" | sed 's/@.*//' )
-    local vless_address=$(echo "${tag}" | sed 's/.*@\(.*\):.*/\1/')
-    local vless_port=$(echo "${tag}" | sed 's/.*@.*:\(.*\)?.*/\1/')
-    # Используем [?&] для корректного поиска параметров в query string
-    # BusyBox sed не поддерживает \? как GNU sed, поэтому [?&] надёжнее
-    # v686: ВСЕ параметры разбираются ТОЛЬКО grep-идиомой. Раньше снимок значений
-    # шёл через `sed 's/.*[?&]key=\([^&]*\).*/\1/'` — при отсутствии параметра
-    # шаблон не срабатывает и sed ВОЗВРАЩАЕТ ВСЮ СТРОКУ (целый tag) вместо пустого
-    # значения: ссылка без flow/sni/sid получала мусор вместо дефолта.
-    local vless_network=$(echo "${tag}" | grep -oE '[?&]type=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_sni=$(echo "${tag}" | grep -oE '[?&]sni=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_short_id=$(echo "${tag}" | grep -oE '[?&]sid=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_browser_fp=$(echo "${tag}" | grep -oE '[?&]fp=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_pub_key=$(echo "${tag}" | grep -oE '[?&]pbk=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_security=$(echo "${tag}" | grep -oE '[?&]security=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_flow=$(echo "${tag}" | grep -oE '[?&]flow=[^&]*' | head -1 | cut -d= -f2-)
-    # v686: параметры транспорта (xhttp/ws/grpc) — path/host/mode/serviceName
-    local vless_path=$(echo "${tag}" | grep -oE '[?&]path=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_host=$(echo "${tag}" | grep -oE '[?&]host=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_mode=$(echo "${tag}" | grep -oE '[?&]mode=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_svc=$(echo "${tag}" | grep -oE '[?&]serviceName=[^&]*' | head -1 | cut -d= -f2-)
-    # v687: xhttp поверх TLS требует alpn и xPaddingBytes — без них сервер
-    # отвергает соединение (жалоба: ссылка работает в v2rayTun, в kvas нет).
-    # v2rayTun передаёт xPaddingBytes и внутри параметра extra (JSON), и отдельным
-    # x_padding_bytes; alpn приходит url-encoded (http%2F1.1 → http/1.1).
-    local vless_alpn=$(echo "${tag}" | grep -oE '[?&]alpn=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_xpad=$(echo "${tag}" | grep -oE '[?&]x_padding_bytes=[^&]*' | head -1 | cut -d= -f2-)
-    local vless_extra=$(echo "${tag}" | grep -oE '[?&]extra=[^&]*' | head -1 | cut -d= -f2-)
-
-    # v686: urldecode (%XX/+ → символы) — идиома manage.sh: при отсутствии
-    # percent-кодирования возвращаем значение как есть
-    _vless_urldec(){
-        case "$1" in
-            *%*|*+*) printf '%s' "$1" | sed 's/+/ /g; s/%/\\x/g' | xargs -0 printf 2>/dev/null ;;
-            *) printf '%s' "$1" ;;
-        esac
-    }
-    vless_path=$(_vless_urldec "${vless_path}")
-    vless_host=$(_vless_urldec "${vless_host}")
-    vless_svc=$(_vless_urldec "${vless_svc}")
-    # v687: xhttp/TLS параметры (urldecode; extra — источник xPaddingBytes)
-    vless_alpn=$(_vless_urldec "${vless_alpn}")
-    vless_xpad=$(_vless_urldec "${vless_xpad}")
-    vless_extra=$(_vless_urldec "${vless_extra}")
-    if [ -z "${vless_xpad}" ] && [ -n "${vless_extra}" ]; then
-        vless_xpad=$(echo "${vless_extra}" | grep -oE '"xPaddingBytes"[[:space:]]*:[[:space:]]*"[^"]*"' \
-            | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)".*/\1/')
+    local link=${1%%#*} file=${2:-$VLESS_CONFIG_FILE} port=${3:-$PROXY_VLESS_PORT}
+    local authority query tmp
+    case "$link" in vless://*@*:*\?*) ;; *) echo 'Ошибка формата ссылки VLESS' >&2; return 1 ;; esac
+    authority=${link%%\?*}; authority=${authority#vless://}; authority=${authority%/}
+    query=$(printf '%s\n' "${link#*\?}" | _vless_query) || return 1
+    if printf '%s\n' "$query" | grep -qx 'encryption=mlkem768x25519plus'; then
+        echo 'Неполный encryption: после mlkem768x25519plus нужны режим, RTT и ключ сервера.' >&2
+        return 1
     fi
-    # v686: splithttp — старое имя xhttp, ссылки с ним не распознавались
-    [ "${vless_network}" = "splithttp" ] && vless_network="xhttp"
-
-    # Проверка наличия обязательных параметров
-
-    [ -z "${vless_id}" ] && {
-        vless_id=$(echo "${tag}" | sed 's/\(.*\)@.*:.*/\1/')
-        [ -z "${vless_id}" ] && {
-                error "Не задан идентификатор пользователя"; exit 1
-        }
-    }
-    [ -z "${vless_address}" ] && {
-        error "Не задан адрес сервера"; exit 1
-    }
-    [ -z "${vless_port}" ] && {
-        error "Не задан порт сервера"; exit 1
-    }
-    [ -z "${vless_network}" ] && {
-        error "Не задан тип сетевого соединения"; exit 1
-    }
-    [ -z "${vless_sni}" ] && {
-        error "Не задано имя сервера"; exit 1
-    }
-    # Устанавливаем security по умолчанию если не задан
-    [ -z "${vless_security}" ] && vless_security="reality"
-
-    # Определяем flow и streamSettings в зависимости от типа подключения
-    local flow_line=""
-    local stream_settings=""
-
-    if [ "${vless_security}" = "reality" ]; then
-        # Для Reality: flow обязателен
-        [ -z "${vless_flow}" ] && vless_flow="xtls-rprx-vision"
-        flow_line="\"flow\": \"${vless_flow}\","
-
-        [ -z "${vless_short_id}" ] && {
-            error "Не задан сокращенный id"; exit 1
-        }
-        [ -z "${vless_browser_fp}" ] && {
-            error "Не задан тип браузера"; exit 1
-        }
-        [ -z "${vless_pub_key}" ] && {
-            error "Не задан публичный ключ сервера"; exit 1
-        }
-
-        stream_settings="\"security\": \"reality\",
-                \"realitySettings\": {
-                    \"publicKey\": \"${vless_pub_key}\",
-                    \"fingerprint\": \"${vless_browser_fp}\",
-                    \"serverName\": \"${vless_sni}\",
-                    \"shortId\": \"${vless_short_id}\",
-                    \"spiderX\": \"/\"
-                },"
-    elif [ "${vless_network}" = "xhttp" ]; then
-        # Для xhttp: flow НЕ нужен
-        flow_line=""
-        stream_settings="\"security\": \"tls\",
-                \"tlsSettings\": {
-                    \"serverName\": \"${vless_sni}\",
-                    \"fingerprint\": \"${vless_browser_fp:-chrome}\"
-                },"
-    else
-        # Для других типов (tcp, grpc, ws)
-        flow_line=""
-        stream_settings="\"security\": \"tls\",
-                \"tlsSettings\": {
-                    \"serverName\": \"${vless_sni}\"
-                },"
+    mkdir -p "$(dirname "$file")" /tmp/log || return 1
+    tmp=$(mktemp "${file}.XXXXXX") || return 1
+    if ! printf '%s\n' "$query" | jq -eRs --arg server "$authority" --arg listen "$PROXY_LOCAL_IP" --arg port "$port" '
+        def fallback(d): if .==null or .=="" then d else . end;
+        def mask:
+            if .=="header-custom" then {tcp:[{type:.,settings:{}}]}
+            else fromjson | if type=="object" and (has("tcp") or has("udp") or has("quicParams")) then .
+                elif .type=="header-custom" then {tcp:[.]}
+                else error("fm") end end;
+        (split("\n") | map(select(length>0) | capture("^(?<key>[^=]+)=(?<value>.*)$")) | reverse | from_entries) as $q |
+        ($server | capture("^(?<id>[^@/]+)@(?<host>\\[[^]]+\\]|[^:/@]+):(?<port>[0-9]+)$")) as $s |
+        ($s.host | ltrimstr("[") | rtrimstr("]")) as $host |
+        ($s.port|tonumber|select(.>0 and .<=65535)) as $remote |
+        ($q.type | fallback("tcp") | if .=="splithttp" then "xhttp" else . end) as $net |
+        ($q.encryption | fallback("none")) as $enc |
+        ($q.security | fallback(if $enc!="none" and ($q.pbk|fallback(""))=="" then "none" else "reality" end)) as $sec |
+        ($q.sni|fallback($host)) as $sni |
+        ($q.flow // (if $sec=="reality" and $enc=="none" then "xtls-rprx-vision" else "" end)) as $flow |
+        ($q.alpn|fallback("")|split(",")|map(gsub("^\\s+|\\s+$";"")|select(length>0))) as $alpn |
+        ($q.x_padding_bytes|fallback(try ($q.extra|fromjson|.xPaddingBytes) catch null)) as $pad |
+        (if $sec=="reality" then {realitySettings:{publicKey:($q.pbk|fallback(error("pbk"))),
+            fingerprint:($q.fp|fallback("chrome")),serverName:$sni,shortId:($q.sid//""),spiderX:($q.spx|fallback("/"))}}
+         elif $sec=="tls" then {tlsSettings:({serverName:$sni,fingerprint:($q.fp|fallback("chrome"))} +
+            (if ($alpn|length)>0 then {alpn:$alpn} else {} end))}
+         elif $sec=="none" then {} else error("security") end) as $security |
+        (if $net=="xhttp" then {xhttpSettings:({path:($q.path|fallback("/")),host:($q.host//""),mode:($q.mode|fallback("auto"))} +
+            (if $pad then {xPaddingBytes:$pad} else {} end))}
+         elif $net=="ws" then {wsSettings:{path:($q.path|fallback("/")),host:($q.host//"")}}
+         elif $net=="grpc" then {grpcSettings:{serviceName:($q.serviceName|fallback($q.path//""))}}
+         else {} end) as $transport |
+        {log:{access:"/tmp/log/xray-access.log",error:"/tmp/log/xray-errors.log",loglevel:"error"},
+         routing:{rules:[],domainStrategy:"AsIs"},
+         inbounds:[{listen:$listen,port:$port,protocol:"socks",settings:{udp:true}}],
+         outbounds:[{tag:"vless",protocol:"vless",
+           settings:({address:$host,port:$remote,id:$s.id,encryption:$enc} +
+             (if ($net=="tcp" or $net=="raw") and $flow!="" then {flow:$flow} else {} end)),
+           streamSettings:({network:$net,security:$sec} + $security + $transport +
+             (if ($q.fm|fallback(""))!="" then {finalmask:($q.fm|mask)} else {} end))}]}
+    ' > "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; echo 'Ошибка параметров VLESS: проверьте адрес, security, pbk и fm (JSON)' >&2; return 1
     fi
-
-    # v687: alpn обязателен для xhttp поверх TLS — без него сервер отвергает
-    # handshake, соединение не поднимается (жалоба: ссылка работает в v2rayTun,
-    # в kvas нет). Добавляем и в другие tls-ветки: список "h2,http/1.1" совместим
-    # с ws/grpc/tcp (там alpn либо не задан, либо приходит корректный).
-    local alpn_line=""
-    if [ -n "${vless_alpn}" ]; then
-        alpn_line=",
-                    \"alpn\": [$(echo "${vless_alpn}" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sed 's/.*/"&"/' | tr '\n' ',' | sed 's/,$//')]"
-    fi
-
-    # v686: настройки ТРАНСПОРТА — отдельно от ветки security (reality/tls).
-    # Раньше обе ветки конфига жёстко писали "tcpSettings": у ссылок
-    # type=xhttp (и ws/grpc) не было своих настроек → `xray -test` проходил
-    # (конфиг формально валиден), а соединение не поднималось — path/host/mode
-    # оставались дефолтными и не совпадали с сервером (жалоба: type=xhttp
-    # не подключается). Алиас splithttp нормализован выше. Для tcp (и h2)
-    # блок воспроизводится побайтово — регрессии нет.
-    local transport_block=""
-    case "${vless_network}" in
-        xhttp)
-            # v687: xPaddingBytes — сервер xhttp требует согласованную длину
-            # паддинга; без неё соединение сбрасывается (v2rayTun её передаёт).
-            local xpad_line=""
-            [ -n "${vless_xpad}" ] && xpad_line=",
-                    \"xPaddingBytes\": \"${vless_xpad}\""
-            transport_block="                \"xhttpSettings\": {
-                    \"path\": \"${vless_path:-/}\",
-                    \"host\": \"${vless_host}\",
-                    \"mode\": \"${vless_mode:-auto}\"${xpad_line}
-                }"
-            ;;
-        ws)
-            transport_block="                \"wsSettings\": {
-                    \"path\": \"${vless_path:-/}\",
-                    \"host\": \"${vless_host}\"
-                }"
-            ;;
-        grpc)
-            transport_block="                \"grpcSettings\": {
-                    \"serviceName\": \"${vless_svc:-${vless_path}}\"
-                }"
-            ;;
-        *)
-            transport_block="                \"tcpSettings\": {
-                    \"header\": {
-                        \"type\": \"none\"
-                    }
-                }"
-            ;;
-    esac
-
-    # Генерируем конфиг в зависимости от типа подключения
-    # flow нужен ТОЛЬКО для reality + НЕ xhttp (v641: и НЕ grpc — xray отклоняет
-    # flow на grpc, тоннель не поднимался: строчку flow приходилось удалять руками;
-    # tcp/ws/h2 и все tls-ветки получают конфиг побайтово как раньше)
-    local need_flow="no"
-    if [ "${vless_security}" = "reality" ] && [ "${vless_network}" != "xhttp" ] && [ "${vless_network}" != "grpc" ]; then
-        need_flow="yes"
-    fi
-
-    mkdir -p "$(dirname "${_vless_file}")"
-
-    if [ "${vless_security}" = "reality" ]; then
-        # Определяем строку flow
-        local flow_line=""
-        if [ "${need_flow}" = "yes" ]; then
-            flow_line='
-                                "flow": "xtls-rprx-vision",'
+    # Новые ядра удалили vnext. Старым даём тот же конфиг в прежней схеме.
+    if [ -x "$XRAY" ] && ! "$XRAY" run -test -format json -c stdin: < "$tmp" >/dev/null 2>&1; then
+        if ! (umask 077; jq '.outbounds[0].settings |= {vnext:[{address,port,users:[del(.address,.port)]}]}' "$tmp" > "$tmp.old") ||
+           ! "$XRAY" run -test -format json -c stdin: < "$tmp.old" >/dev/null 2>&1 || ! mv -f "$tmp.old" "$tmp"; then
+            rm -f "$tmp" "$tmp.old"
+            echo 'Xray отклонил VLESS. Проверьте версию ядра и полный параметр encryption (режим, RTT, ключ).' >&2
+            return 1
         fi
-
-        cat > "${_vless_file}" << EOF
-
-{
-    "log": {
-        "access": "/tmp/log/xray-access.log",
-        "error": "/tmp/log/xray-errors.log",
-        "loglevel": "error"
-    },
-    "routing": {
-        "rules": [],
-        "domainStrategy": "AsIs"
-    },
-    "inbounds": [
-        {
-            "listen": "${PROXY_LOCAL_IP}",
-            "port": "${PROXY_VLESS_PORT}",
-            "protocol": "socks",
-            "settings": {
-                "udp": true
-            }
-        }
-    ],
-    "outbounds": [
-        {
-            "tag": "vless",
-            "protocol": "vless",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": "${vless_address}",
-                        "port": ${vless_port},
-                        "users": [
-                            {
-                                "id": "${vless_id}",${flow_line}
-                                "encryption": "none"
-                            }
-                        ]
-                    }
-                ]
-            },
-            "streamSettings": {
-                "network": "${vless_network}",
-                "security": "reality",
-                "realitySettings": {
-                    "publicKey": "${vless_pub_key}",
-                    "fingerprint": "${vless_browser_fp}",
-                    "serverName": "${vless_sni}",
-                    "shortId": "${vless_short_id}",
-                    "spiderX": "/"
-                },
-${transport_block}
-            }
-        }
-    ]
-}
-EOF
-    else
-        # Для xhttp/tcp/grpc/ws — без flow и realitySettings
-        cat > "${_vless_file}" << EOF
-
-{
-    "log": {
-        "access": "/tmp/log/xray-access.log",
-        "error": "/tmp/log/xray-errors.log",
-        "loglevel": "error"
-    },
-    "routing": {
-        "rules": [],
-        "domainStrategy": "AsIs"
-    },
-    "inbounds": [
-        {
-            "listen": "${PROXY_LOCAL_IP}",
-            "port": "${PROXY_VLESS_PORT}",
-            "protocol": "socks",
-            "settings": {
-                "udp": true
-            }
-        }
-    ],
-    "outbounds": [
-        {
-            "tag": "vless",
-            "protocol": "vless",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": "${vless_address}",
-                        "port": ${vless_port},
-                        "users": [
-                            {
-                                "id": "${vless_id}",
-                                "encryption": "none"
-                            }
-                        ]
-                    }
-                ]
-            },
-            "streamSettings": {
-                "network": "${vless_network}",
-                "security": "${vless_security}",
-                "tlsSettings": {
-                    "serverName": "${vless_sni}",
-                    "fingerprint": "${vless_browser_fp:-chrome}"${alpn_line}
-                },
-${transport_block}
-            }
-        }
-    ]
-}
-EOF
     fi
-
-    return 0
+    mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
-
 
 
 set_cursor_to_line_above() {

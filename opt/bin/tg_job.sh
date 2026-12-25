@@ -138,9 +138,10 @@ ${_out:-нет вывода}"
 		_speed=0
 		# shellcheck disable=SC2086
 		_speed=$(curl -s --max-time 15 ${_opt} -o /dev/null -w '%{speed_download}' "https://speed.cloudflare.com/__down?bytes=1048576" 2>/dev/null)
-		{ [ -z "${_speed}" ] || [ "${_speed}" = "0" ]; } && \
+		if [ -z "${_speed}" ] || [ "${_speed}" = "0" ]; then
 			# shellcheck disable=SC2086
 			_speed=$(curl -s --max-time 15 ${_opt} -o /dev/null -w '%{speed_download}' "https://nbg1-speed.hetzner.com/1MB.bin" 2>/dev/null)
+		fi
 		[ -z "${_speed}" ] && _speed=0
 		_speed=$(printf '%s' "${_speed}" | awk '{printf "%.0f", $1/1024}')
 		tbj_send "Тест ${_site} через $(tb_friendly "${_iface}"):

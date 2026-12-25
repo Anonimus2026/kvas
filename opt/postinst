@@ -21,6 +21,17 @@ if [ "$1" = "configure" ]; then
     [ -f /opt/apps/kvas/hysteria/etc/ndm/check_space.sh ] && chmod +x /opt/apps/kvas/hysteria/etc/ndm/check_space.sh
     [ -f /opt/apps/kvas/awg/etc/ndm/test_connection.sh ] && chmod +x /opt/apps/kvas/awg/etc/ndm/test_connection.sh
 
+    # Refresh previously copied hooks as well as symlinks, without enabling paused VPNs.
+    _ndm=/opt/etc/ndm
+    if [ -f "$_ndm/ifstatechanged.d/100-kvas-vpn" ] || [ -f "$_ndm/iflayerchanged.d/100-kvas-vpn" ]; then
+        _major=$(curl -fs -m 5 localhost:79/rci/show/version | jq -r '.title // "" | match("[0-9]+(?=\\.)").string' 2>/dev/null)
+        if [ "$_major" -ge 4 ] 2>/dev/null; then
+            mkdir -p "$_ndm/iflayerchanged.d" &&
+            ln -sf /opt/apps/kvas/etc/ndm/iflayerchanged.d/100-kvas-vpn "$_ndm/iflayerchanged.d/100-kvas-vpn" &&
+            rm -f "$_ndm/ifstatechanged.d/100-kvas-vpn"
+        fi
+    fi
+
     kvas_conf="/opt/etc/kvas.conf"
     _conf_existed=false
     [ -f "${kvas_conf}" ] && _conf_existed=true
@@ -32,7 +43,7 @@ if [ "$1" = "configure" ]; then
     fi
     # APP_RELEASE — из Version установленного пакета (раньше был хардкод 549)
     _rel=$(opkg status kvas 2>/dev/null | sed -n 's/^Version: //p' | head -1 | sed -n 's/.*beta-10-\([0-9][0-9]*\).*/\1/p')
-    [ -z "${_rel}" ] && _rel=697
+    [ -z "${_rel}" ] && _rel=698
     if grep -q "^APP_RELEASE=" "${kvas_conf}" 2>/dev/null; then
         sed -i "s/^APP_RELEASE=.*/APP_RELEASE=${_rel}/" "${kvas_conf}"
     else
