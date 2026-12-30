@@ -2166,8 +2166,11 @@ ndm_interface_change() {
 	# пока нам ещё доступно "старое" соединение
 	ip4__flush 'chain table' &>/dev/null
 
-	set_config_value "INFACE_ENT" "${inface_entware}"
-	set_config_value "INFACE_CLI" "${inface_cli}"
+	# v703: не затираем сохранённые значения пустыми — иначе после сбоя
+	# скана в конфиге оказываются пустые INFACE_ENT/INFACE_CLI
+	[ -n "${inface_entware}" ] && set_config_value "INFACE_ENT" "${inface_entware}"
+	[ -n "${inface_cli}" ] && set_config_value "INFACE_CLI" "${inface_cli}"
+	return 0
 }
 # ------------------------------------------------------------------------------------------
 #
@@ -2192,11 +2195,35 @@ ndm_gateway_change() {
 vpn_on() {
 
 	inface_entware="${1}"
-	inface_cli=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" | cut -d '|' -f1 )
-	inface_cli_desc=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" | cut -d '|' -f3 )
+	# v703: grep по отсутствующему файлу не должен засорять вывод
+	inface_cli=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" 2>/dev/null | cut -d '|' -f1 )
+	inface_cli_desc=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" 2>/dev/null | cut -d '|' -f3 )
+
+	# v703: соединения нет в скане (файл не создан или устарел) —
+	# повторяем скан один раз. Раньше пустой inface_cli приводил к
+	# молчаливой смерти установки: состояние интерфейса не совпадало
+	# с "down", туннель не поднимался, а вся ошибка уходила в лог.
+	if [ -z "${inface_cli}" ]; then
+		update_interface_name_list &>/dev/null
+		inface_cli=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" 2>/dev/null | cut -d '|' -f1 )
+		inface_cli_desc=$(grep "${inface_entware}" "${INFACE_NAMES_FILE}" 2>/dev/null | cut -d '|' -f3 )
+	fi
+
+	# v703: не смогли определить интерфейс — сообщаем видимо и возвращаем
+	# код ошибки, НЕ убивая весь процесс настройки (exit 1 внутри setup).
+	if [ -z "${inface_cli}" ]; then
+		error "Не удалось определить имя интерфейса для ${inface_entware}."
+		error "Список интерфейсов не создан (${INFACE_NAMES_FILE})."
+		when_bad "ОШИБКА"
+		return 1
+	fi
 
 	ready "Интерфейс ${inface_cli_desc} подключен "
-	{
+	# v703: тяжёлый блок выполняется в подпроцессе — его exit 1 больше
+	# не убивает весь процесс настройки пакета, а вывод ошибок остаётся
+	# перенаправленным в ERROR_LOG_FILE (как и раньше).
+	_vpn_rc=0
+	(
 		# Производим замену в библиотеке ndm основных значения интерфейсов
 		ndm_interface_change "${inface_entware}" "${inface_cli}"
 
@@ -2206,12 +2233,13 @@ vpn_on() {
 #		Если версия фирменной оболочки равно или больше 4.0,
 #		то применяем механизм iflayerchanged.d, если нет, то ifstatechanged.d
 		hook_dir=$(get_hook_dir)
-		install_vpn_hook "$hook_dir" || return 1
+		install_vpn_hook "$hook_dir" || exit 1
 
 		state=$(get_value_interface_field "${inface_cli}" state)
 
-		if [ "${state}" = 'down' ]; then
-			curl -s -d '{"up":"true"}' "${INFACE_PART_REQUEST}/${inface_cli}" &> /dev/null
+		if [ "${state}" = 'down' ] || [ -z "${state}" ]; then
+			# v703: -m 5 — таймаут, чтобы зависший запрос не убивал настройку
+			curl -s -m 5 -d '{"up":"true"}' "${INFACE_PART_REQUEST}/${inface_cli}" &> /dev/null
 		fi
 		connected=$state
 		for retry in 1 2 3; do
@@ -2223,15 +2251,21 @@ vpn_on() {
 #		if [ "${connected}" = 'no' ]; then
 		if [ "${connected}" != 'up' ]; then
 
-			when_bad "ОШИБКА"
-			error "Возникла ошибка при подключении интерфейса ${inface_entware}!"
-			error "Проверьте доступность сервера и настройки клиента!"
 			exit 1
 		else
 			update_iptables
 		fi
-	} 1> /dev/null 2> "${ERROR_LOG_FILE}"
-	ready_status "${?}" "Возникла ошибка при подключении VPN соединения [${inface_cli_desc}]" "УСПЕШНО"
+		exit 0
+	) 1> /dev/null 2> "${ERROR_LOG_FILE}"
+	_vpn_rc="${?}"
+
+	# v703: сообщения об ошибке — наружу, а не только в ERROR_LOG_FILE
+	if [ "${_vpn_rc}" != 0 ]; then
+		error "Возникла ошибка при подключении интерфейса ${inface_entware}!"
+		error "Проверьте доступность сервера и настройки клиента!"
+	fi
+	ready_status "${_vpn_rc}" "Возникла ошибка при подключении VPN соединения [${inface_cli_desc}]" "УСПЕШНО"
+	return "${_vpn_rc}"
 
 }
 
@@ -2607,7 +2641,19 @@ update_interface_name_list() {
 	print_line
 
 	local interfaces
-	interfaces=$(curl -fsS -m 5 "$INFACE_REQUEST") || return 1
+	# v703: повторяем запрос до 3 раз — единичный сбой (занятый роутер
+	# во время установки) не должен оставлять список интерфейсов пустым
+	_scan_attempt=1
+	interfaces=""
+	while [ "${_scan_attempt}" -le 3 ]; do
+		if interfaces=$(curl -fsS -m 8 "$INFACE_REQUEST" 2>/dev/null) && [ -n "${interfaces}" ]; then
+			break
+		fi
+		interfaces=""
+		_scan_attempt=$(( _scan_attempt + 1 ))
+		sleep 1
+	done
+	[ -n "${interfaces}" ] || return 1
 	printf '%s' "$interfaces" | jq -e 'length > 0 and (type=="object" or type=="array")' >/dev/null || return 1
 	HOOK_INFACE_FILE=/opt/etc/ndm/$(get_hook_dir)/100-save-inface_entware
 	mkdir -p "${HOOK_INFACE_FILE%/*}" || return 1
@@ -2962,6 +3008,14 @@ switch_vpn_on(){
 #	entware интерфейс
 	inface_entware=${1}
 	cli_inface=${2}
+	# v703: пустые аргументы раньше молча стирали INFACE_ENT/INFACE_CLI
+	# в конфиге (ndm_interface_change) и убивали настройку в vpn_on
+	if [ -z "${inface_entware}" ] || [ -z "${cli_inface}" ]; then
+		error "Не выбран VPN интерфейс (ent=[${inface_entware}] cli=[${cli_inface}])."
+		error "Выберите соединение командой: kvas vpn set"
+		when_bad "ОШИБКА"
+		return 1
+	fi
 #	Меняем интерфейс в файле ndm
 	ndm_interface_change "${inface_entware}" "${cli_inface}"
 	

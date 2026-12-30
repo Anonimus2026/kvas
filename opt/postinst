@@ -46,7 +46,7 @@ if [ "$1" = "configure" ]; then
     fi
     # APP_RELEASE — из Version установленного пакета (раньше был хардкод 549)
     _rel=$(opkg status kvas 2>/dev/null | sed -n 's/^Version: //p' | head -1 | sed -n 's/.*beta-10-\([0-9][0-9]*\).*/\1/p')
-    [ -z "${_rel}" ] && _rel=702
+    [ -z "${_rel}" ] && _rel=703
     if grep -q "^APP_RELEASE=" "${kvas_conf}" 2>/dev/null; then
         sed -i "s/^APP_RELEASE=.*/APP_RELEASE=${_rel}/" "${kvas_conf}"
     else
@@ -132,13 +132,14 @@ if [ "$1" = "configure" ]; then
     # SETUP_FINISHED=true (см. выше) — мастер не показываем.
     # Запускаем С ЗАДЕРЖКОЙ в фоне: postinst выполняется ВНУТРИ транзакции
     # opkg, и вложенный opkg update/install из setup упёрся бы в лок opkg.
-    # Через 2 секунды транзакция завершена — мастер стартует с терминала
-    # (/dev/tty). Если терминала нет — мастер отложится до первого запуска
-    # kvas (гейт по SETUP_FINISHED в bin/kvas).
+    # Через 5 секунд транзакция завершена — мастер стартует с терминала
+    # (/dev/tty). Если терминала нет — setup выполнится в фоне, а мастер
+    # отложится до первого интерактивного запуска kvas
+    # (SETUP_WIZARD_TODO, см. bin/kvas).
     _kvas_need_setup=""
     [ -z "$(sed -n 's/^SETUP_FINISHED=//p' "${kvas_conf}" 2>/dev/null | head -1)" ] && _kvas_need_setup=1
     if [ -n "${_kvas_need_setup}" ] && [ -t 0 ]; then
-        ( sleep 2; exec /opt/apps/kvas/bin/kvas setup < /dev/tty > /dev/tty 2>&1 ) >/dev/null 2>&1 &
+        ( sleep 5; exec /opt/apps/kvas/bin/kvas setup < /dev/tty > /dev/tty 2>&1 ) >/dev/null 2>&1 &
     else
         /opt/apps/kvas/bin/kvas init >/dev/null 2>&1 &
     fi

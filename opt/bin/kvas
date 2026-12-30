@@ -42,8 +42,33 @@ cmd_show_kvas_list(){
 
 # v702: upgrade/update/rollback в гейт не попадают — `kvas upgrade` больше
 # не запускает мастер настройки (и вообще не входит в cmd_install).
-if  echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help|upgrade|update|rollback' && [ -z "$(get_config_value "SETUP_FINISHED")" ]; then
+# v703: SETUP_WIZARD_TODO — установка уже прошла в фоне (без терминала),
+# осталось показать мастер соединений; к upgrade/update/rollback тоже не касается.
+_kvas_gate=0
+if echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help|upgrade|update|rollback'; then
+	[ -z "$(get_config_value "SETUP_FINISHED")" ] && _kvas_gate=1
+	# явный `kvas setup` идёт по обычному диспетчеру (полная настройка),
+	# а не только к мастеру
+	[ "${_kvas_gate}" = 0 ] && [ "${1}" != "setup" ] && \
+		[ "$(get_config_value "SETUP_WIZARD_TODO")" = "true" ] && _kvas_gate=2
+fi
+
+if [ "${_kvas_gate}" != 0 ]; then
 	print_line
+	if [ "${_kvas_gate}" = 2 ]; then
+		# v703: установка выполнена, но мастер соединений не показан
+		# (запуск шёл в фоне, терминала не было) — показываем только мастер
+		warning "Настройка соединений не выполнена — запускаем мастер"
+		print_line
+		_require setup vpn vless route check monitor hosts
+		if [ -t 0 ]; then
+			setup_wizard_run && set_config_value "SETUP_WIZARD_TODO" ""
+		else
+			error "Нет терминала — мастер покажем при следующем запуске kvas" "1"
+		fi
+		print_line
+		exit 0
+	fi
 	echo "${2}" | grep -qE 'upgrade|true' && warning "Запускаем настройку пакета" || {
 		error "Настройка пакета не завершена, запускаем настройку пакета" "1"
 		print_line

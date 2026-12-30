@@ -612,6 +612,8 @@ _wiz_proxy_name(){ # $1 = hysteria|awg -> имя socks5-интерфейса и�
 
 _wiz_resolve_ent(){ # $1 = cli-имя интерфейса -> entware id (kernel dev)
 	local _e
+	# v703: только чтение списка — без перескана (его делает шаг D),
+	# иначе в вывод мастера попадает лишний шум
 	_e=$(grep "^${1}|" "${INFACE_NAMES_FILE}" 2>/dev/null | cut -d'|' -f2)
 	if [ -z "${_e}" ]; then _e="$1"; fi
 	printf '%s' "${_e}"
@@ -819,6 +821,12 @@ setup_wizard_configure(){
 	if [ "${_missing}" = 1 ]; then
 		update_interface_name_list
 	fi
+	# v703: список интерфейсов обязан существовать перед подключением —
+	# иначе шаг E определяет entware-id по имени соединения и настройка
+	# прерывается на неверном адресе интерфейса
+	if [ ! -f "${INFACE_NAMES_FILE}" ]; then
+		show_interface_name_list_process no
+	fi
 
 	#--- E. активный интерфейс = первое выбранное соединение ------------------
 #	как старый select_vpn_interface на установке: активируется только
@@ -828,6 +836,19 @@ setup_wizard_configure(){
 #	здесь тоннель не трогаем — иначе start_vless пожалуется «не настроен».
 	_prim=$(printf '%s' "${WIZ_CONNECTIONS}" | cut -d' ' -f1)
 	if [ "${_prim}" = "aggregator" ]; then _prim="vless"; fi
+	_do_switch=""
+	case "${_prim}" in vless|shadowsocks|hysteria|awg) _do_switch=1 ;; esac
+	if [ -n "${_do_switch}" ]; then
+		# v703: список интерфейсов обязан существовать перед подключением —
+		# иначе vpn_on не находит имя соединения и настройка прерывается
+		[ -f "${INFACE_NAMES_FILE}" ] || show_interface_name_list_process no
+		if [ ! -f "${INFACE_NAMES_FILE}" ]; then
+			warning "Список интерфейсов недоступен — подключение тоннеля отложено."
+			echo -e " Настройте соединение позже: ${GREEN}kvas vpn set${NC}"
+			_do_switch=""
+		fi
+	fi
+	if [ -n "${_do_switch}" ]; then
 	case "${_prim}" in
 		vless)
 			if _wiz_selected vless; then
@@ -847,6 +868,7 @@ setup_wizard_configure(){
 			switch_vpn_on "${_ent}" "${_cli}"
 			;;
 	esac
+	fi
 
 	#--- G. включение агрегатора --------------------------------------------
 	if _wiz_selected aggregator; then
@@ -954,10 +976,20 @@ cmd_install(){
 
 #	обновляем itpables
 	ready 'Обновляем пакеты opkg'
+	# v703: postinst запускает настройку одновременно с другими opkg-процессами
+	# (обновление Entware, установка xray) — ждем освобождения opkg-блокировки,
+	# иначе в лог падает "Could not lock /opt/tmp/opkg.lock" и ОШИБКА.
+	_opkg_wait=40
+	while [ "${_opkg_wait}" -gt 0 ] && command -v pgrep >/dev/null 2>&1 \
+		&& pgrep -f '[o]pkg ' >/dev/null 2>&1; do
+		sleep 2
+		_opkg_wait=$(( _opkg_wait - 2 ))
+	done
+	# stderr от list-installed убираем — оттуда приходит "Collected errors"
 	{
 		opkg update >/dev/null 2>&1
-		opkg list-installed | grep -q 'nano' && opkg remove nano >/dev/null 2>&1
-		opkg list-installed | grep -q 'dnsmasq-full' && opkg remove dnsmasq-full --force-depends >/dev/null 2>&1
+		opkg list-installed 2>/dev/null | grep -q 'nano' && opkg remove nano >/dev/null 2>&1
+		opkg list-installed 2>/dev/null | grep -q 'dnsmasq-full' && opkg remove dnsmasq-full --force-depends >/dev/null 2>&1
 		opkg install dnsmasq-full --force-maintainer >/dev/null 2>&1
 		opkg install iptables nano-full >/dev/null 2>&1
 	} && when_ok 'ГОТОВО' || when_bad 'ОШИБКА'
@@ -1051,7 +1083,11 @@ cmd_install(){
 				restore_backups
 				[ -d "${KVAS_BACKUP_PATH}.preserved" ] && mv "${KVAS_BACKUP_PATH}.preserved" "${KVAS_BACKUP_PATH}" 2>/dev/null
 				[ "${_ubk}" = 1 ] && [ -d /opt/kvas_uninstall_backup.preserved ] && mv /opt/kvas_uninstall_backup.preserved /opt/kvas_uninstall_backup 2>/dev/null
-				restore_backups
+				# v703: ВТОРОЙ restore_backups убирал «пропуск» — бэкап
+				# восстанавливался повторно, INFACE_* возвращались из старого
+				# конфига и установка уходила в подключение несуществующего
+				# интерфейса. Теперь при «нет» действительно используем
+				# конфиги по умолчанию, а бэкап просто сохраняем.
 			;;
 		esac
 
@@ -1073,6 +1109,9 @@ cmd_install(){
 		else
 #			Если изменений не было, то восстанавливаем соединение
 #			Не даём switch_vpn_on остановить/перезапускать xray
+			# v703: список интерфейсов должен существовать до подключения —
+			# иначе vpn_on не находит имя соединения и настройка прерывается
+			show_interface_name_list_process no
 			_XRAY_INIT_SAVE="$XRAY_INIT"
 			XRAY_INIT="/bin/true"
 			switch_vpn_on "${inface_entware}" "${cli_inface}"
@@ -1181,12 +1220,24 @@ cmd_install(){
 
 	set_config_value 'SETUP_FINISHED' 'true'
 
+	# v703: установка могла выполниться в фоне без терминала — тогда мастер
+	# настройки соединений не показан. Запоминаем, что он впереди: следующий
+	# интерактивный запуск kvas покажет мастер (см. гейт в bin/kvas).
+	# Если соединения уже есть (обновление) или мастер отработал — флаг снимаем.
+	if [ "${WIZ_RAN}" != 1 ] && [ -z "$(get_config_value INFACE_ENT)" ]; then
+		set_config_value 'SETUP_WIZARD_TODO' 'true'
+	else
+		set_config_value 'SETUP_WIZARD_TODO' ''
+	fi
+
 	# Проверяем что значение записалось
 	if grep -q "SETUP_FINISHED=true" "${KVAS_CONF_FILE}" 2>/dev/null; then
 		echo "Настройка сохранена."
 	else
 		echo "SETUP_FINISHED=true" >> "${KVAS_CONF_FILE}"
 	fi
+	[ "$(get_config_value SETUP_WIZARD_TODO)" = "true" ] && \
+		echo -e " ${YELLOW}Мастер настройки соединений будет показан при следующем запуске kvas.${NOCL}"
 
 	# Отложенная установка Hysteria — только если её НЕ настроил мастер настройки
 	# (v702: hysteria входит в мультивыбор мастера; при успешной настройке
