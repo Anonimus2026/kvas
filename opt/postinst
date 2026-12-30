@@ -154,6 +154,10 @@ if [ "$1" = "configure" ]; then
         /opt/apps/kvas/bin/kvas init </dev/null >/dev/null 2>&1 &
     fi
     # Web UI — запускаем при чистой установке (если ещё не запущен)
+    # socat читает обработчик из /tmp при каждом запросе, в том числе после обновления.
+    if [ -f /tmp/kvas-httpd-handler.sh ] && command -v socat >/dev/null 2>&1; then
+        sh /opt/apps/kvas/bin/monitor/httpd.sh refresh || echo 'Не удалось обновить обработчик Web UI' >&2
+    fi
     if ! pgrep -f "kvas.*monitor.*web" >/dev/null 2>&1 && ! pgrep -f "httpd.sh" >/dev/null 2>&1; then
         /opt/bin/kvas monitor web start >/dev/null 2>&1 &
     fi

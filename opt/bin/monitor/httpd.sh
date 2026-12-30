@@ -33,7 +33,9 @@ if [ ! -d "$WWW_DIR" ]; then
 fi
 
 # CGI handler — written to file, no heredoc issues
-cat > /tmp/kvas-httpd-handler.sh << 'HANDLER_EOF'
+handler=$(mktemp /tmp/kvas-httpd-handler.XXXXXX) || exit 1
+trap 'rm -f "$handler"' EXIT
+cat > "$handler" << 'HANDLER_EOF'
 #!/bin/sh
 W="/opt/apps/kvas/bin/monitor/www"
 LOG_FILE=${MONITOR_WEB_LOG:-/tmp/kvas-monitor-web.log}
@@ -52,13 +54,21 @@ while IFS='' read -r L; do
     [ -z "$R" ] && R="$L"
     # Парсим Content-Length для POST
     case "$L" in
-        [Cc]ontent-[Ll]ength:*) CL="${L#*: }"; CL="${CL//[!0-9]/}" ;;
+        [Cc]ontent-[Ll]ength:*) CL=$(printf '%s' "${L#*:}" | tr -d ' \t') ;;
     esac
 done
 M=$(echo "$R" | awk '{print $1}')
 P=$(echo "$R" | awk '{print $2}')
 S=$(echo "$P" | sed 's/[?#].*//')
 log "request method=${M:-unknown} path=${S:-/} content-length=${CL:-0}"
+case "$S" in */../*|*/..|*/kvas_backup.tar.gz) printf 'HTTP/1.0 404 Not Found\r\n\r\n'; exit 0;; esac
+if [ "$M" = POST ]; then
+    case "$CL" in ''|*[!0-9]*) printf 'HTTP/1.0 400 Bad Request\r\n\r\n{"error":"Content-Length required"}'; exit 0;; esac
+    if ! [ "$CL" -le 268435456 ] 2>/dev/null; then
+        printf 'HTTP/1.0 413 Payload Too Large\r\nContent-Type: application/json\r\n\r\n{"error":"Лимит загрузки 256 МиБ"}'
+        exit 0
+    fi
+fi
 
 if echo "$S" | grep -q '^/cgi-bin/'; then
     Q="${P#*\?}"
@@ -71,12 +81,19 @@ if echo "$S" | grep -q '^/cgi-bin/'; then
         # Для POST: пишем body в временный файл, потом передаём через stdin
         if [ "$M" = "POST" ] && [ -n "$CL" ] && [ "$CL" -gt 0 ] 2>/dev/null; then
             # POST: создаём временный файл с body, передаём через переменную
-            _post_file=$(mktemp /tmp/kvas_post_body_XXXXXX) || exit 1
-            head -c "$CL" > "$_post_file" 2>/dev/null
+            _post_file=$(mktemp /opt/.kvas_post_body_XXXXXX) || exit 1
+            trap 'rm -f "$_post_file"' EXIT
+            if ! head -c "$CL" > "$_post_file" || [ "$(wc -c < "$_post_file")" -ne "$CL" ]; then
+                printf 'HTTP/1.0 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{"error":"Загрузка прервана или не хватает места"}'
+                exit 0
+            fi
             printf "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
             export KVAS_POST_BODY="$_post_file"
             "$X"
             rm -f "$_post_file"
+        elif [ "$S" = /cgi-bin/manage.sh ] && [ "${Q%%&*}" = action=backup_file ]; then
+            export KVAS_DOWNLOAD=1
+            "$X"
         else
             printf "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
             "$X"
@@ -112,7 +129,8 @@ else
     fi
 fi
 HANDLER_EOF
-chmod +x /tmp/kvas-httpd-handler.sh
+[ "$?" = 0 ] && chmod 700 "$handler" && mv -f "$handler" /tmp/kvas-httpd-handler.sh || exit 1
+[ "$1" != refresh ] || exit 0
 
 log "starting socat listener on port $PORT"
 MONITOR_WEB_LOG="$LOG_FILE" socat TCP-LISTEN:"$PORT",bind=0.0.0.0,reuseaddr,fork EXEC:"sh /tmp/kvas-httpd-handler.sh" >> "$LOG_FILE" 2>&1 &

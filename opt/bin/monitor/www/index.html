@@ -106,6 +106,8 @@ body.mobile-view #mainUi { padding-bottom:76px; }
 @keyframes spin { to { transform:rotate(360deg); } }
 .msg.ok { background: #23863622; color: #3fb950; border: 1px solid #23863644; display: block; }
 .msg.err { background: #f8514922; color: #f85149; border: 1px solid #f8514944; display: block; }
+.msg.pending { display:block; color:#8b949e; }
+#sysMsg { white-space:pre-wrap; overflow-wrap:anywhere; max-height:260px; overflow-y:auto; }
 .msg.info { background: #1f6feb22; color: #58a6ff; border: 1px solid #1f6feb44; display: block; }
 
 /* Hosts list */
@@ -126,7 +128,11 @@ body.mobile-view #mainUi { padding-bottom:76px; }
 .device-item.active { border-color: #58a6ff; background: #1a2332; }
 .device-item .cb { accent-color: #58a6ff; cursor: pointer; }
 .device-item .ip { color: #58a6ff; min-width: 120px; }
-.device-item .name { color: #c9d1d9; flex: 1; }
+.device-item .name { color: #c9d1d9; flex: 1; min-width:0; overflow-wrap:anywhere; }
+@media (max-width:600px) {
+  #tgPop.open, #settingsPop.open { position:fixed; top:58px; left:10px; right:10px; min-width:0; max-width:none; max-height:calc(100vh - 70px); overflow:auto; }
+  .device-item { flex-wrap:wrap; min-width:0; }
+}
 .device-item .badge { margin-left: auto; font-size: 11px; padding: 0 6px; border-radius: 3px; }
 .filters { margin: 6px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }
 .filters label { color: #8b949e; display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
@@ -164,7 +170,7 @@ window.addEventListener('error', function(e){
   <span style="display:flex;align-items:center;gap:8px;">
     <span class="settings-wrap" id="tgWrap" style="display:none;">
       <button class="settings-btn" id="tgBtn" onclick="toggleTgPop(event)" title="Уведомления"><img src="img/notification.png" alt="Уведомления"></button>
-      <div class="settings-pop" id="tgPop" style="min-width:340px;max-width:92vw;">
+      <div class="settings-pop" id="tgPop" style="width:min(340px, 92vw);">
         <div style="font-size:13px;font-weight:bold;margin-bottom:8px;">Уведомления Telegram</div>
         <div style="display:flex;flex-direction:column;gap:8px;">
           <label>Токен <input type="password" id="tgToken" autocomplete="off" placeholder="123456789:ABC..." style="flex:1;min-width:0;padding:6px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#c9d1d9;font-family:monospace;font-size:12px;"></label>
@@ -510,7 +516,7 @@ window.addEventListener('error', function(e){
       <button class="btn btn-sm" onclick="doRestore(this)">Восстановить</button>
       <button class="btn btn-sm primary" onclick="doKvasInit(this)">Перезагрузка Квас</button>
     </div>
-    <div id="sysMsg" class="msg"></div>
+    <div id="sysMsg" class="msg" role="status" aria-live="polite"></div>
   </div>
 
 </div><!-- /tab-manage -->
@@ -800,7 +806,7 @@ var currentAuthAction = doAuth;
 /* ========== LOADING ========== */
 function loadingBtn(btn, loading) {
   if (!btn) return;
-  if (loading) { btn._text = btn.textContent; btn.disabled = true; btn.textContent = '...'; }
+  if (loading) { if (!btn.disabled) btn._text = btn.textContent; btn.disabled = true; btn.textContent = '...'; }
   else { btn.disabled = false; btn.textContent = btn._text || btn.textContent; }
 }
 
@@ -1046,15 +1052,15 @@ function dnsFixBtn(btn) {
   fetch('/cgi-bin/manage.sh?action=tunnel_start&token=' + AUTH_TOKEN + '&iface=dnsmasq').then(function(r){ return r.json(); }).then(function(d){
     if (btn) { btn.disabled = false; btn.textContent = 'Запустить dnsmasq'; }
     if (d.ok) {
-      if (el) el.innerHTML = '<b style="color:#3fb950">dnsmasq: запущен</b><br>' + (d.msg || 'OK');
+      if (el) el.innerHTML = '<b style="color:#3fb950">dnsmasq: запущен</b><br>' + traceEsc(d.msg || 'OK');
       loadHealth();
       loadSystemStatus();
     } else {
-      if (el) el.innerHTML = '<b style="color:#f85149">Не удалось запустить</b><br>' + (d.error || 'Ошибка');
+      if (el) el.innerHTML = '<b style="color:#f85149">Не удалось запустить</b><br>' + traceEsc(d.error || 'Ошибка');
     }
   }).catch(function(e){
     if (btn) { btn.disabled = false; btn.textContent = 'Запустить dnsmasq'; }
-    if (el) el.innerHTML = '<b style="color:#f85149">Ошибка сети</b><br>' + e.message;
+    if (el) el.innerHTML = '<b style="color:#f85149">Ошибка сети</b><br>' + traceEsc(e.message);
   });
 }
 
@@ -1307,7 +1313,7 @@ function loadTags() {
   if (!el) return;
   el.innerHTML = '<div style="color:#8b949e;font-size:11px;padding:4px 0;"><span class="spinner"></span> Загрузка заквасок...</div>';
   api('/cgi-bin/manage.sh?action=tags_list', function(d){
-    if (!d.ok) { el.innerHTML = '<div class="status status-err">' + (d.error||'error') + '</div>'; return; }
+    if (!d.ok) { el.innerHTML = '<div class="status status-err">' + traceEsc(d.error||'error') + '</div>'; return; }
     if (!d.tags || !d.tags.length) { el.innerHTML = '<div class="status" style="color:#8b949e;">Заквасок нет</div>'; return; }
     _tagsAll = d.tags;
     tagsSearchApply();
@@ -1751,7 +1757,7 @@ function doKvasUpgrade(btn) {
 function renderSiteTest(d) {
   var el = document.getElementById('tunnelTestResult');
   if (!d.ok) {
-    el.innerHTML = '<span style="color:#f85149;">Ошибка: ' + (d.error || 'неизвестная') + '</span>';
+    el.textContent = 'Ошибка: ' + (d.error || 'неизвестная');
     return;
   }
   var httpMap = {'200':'OK','301':'Редирект','302':'Редирект','403':'Запрещено','404':'Не найдено','500':'Ошибка сервера','502':'Шлюз недоступен','000':'Нет ответа'};
@@ -1760,12 +1766,12 @@ function renderSiteTest(d) {
   var ipColor = d.ip === 'нет ответа' ? '#f85149' : '#3fb950';
   var speedColor = d.speed > 1024 ? '#3fb950' : (d.speed > 100 ? '#f0883e' : '#f85149');
   var html = '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;">';
-  html += '<span>IP: <span style="color:' + ipColor + ';font-weight:bold;">' + d.ip + '</span></span>';
-  html += '<span>HTTP: <span style="color:' + httpColor + ';font-weight:bold;">' + d.http + '</span>';
+  html += '<span>IP: <span style="color:' + ipColor + ';font-weight:bold;">' + traceEsc(d.ip) + '</span></span>';
+  html += '<span>HTTP: <span style="color:' + httpColor + ';font-weight:bold;">' + traceEsc(d.http) + '</span>';
   if (httpDesc) html += ' <span style="color:#8b949e;font-size:11px;">' + httpDesc + '</span>';
   html += '</span>';
-  html += '<span>Время: <span style="color:#8b949e;">' + d.time + 's</span></span>';
-  html += '<span>Скорость: <span style="color:' + speedColor + ';font-weight:bold;">' + d.speed + '</span> <span style="color:#8b949e;font-size:11px;">KB/s</span></span>';
+  html += '<span>Время: <span style="color:#8b949e;">' + traceEsc(d.time) + 's</span></span>';
+  html += '<span>Скорость: <span style="color:' + speedColor + ';font-weight:bold;">' + traceEsc(d.speed) + '</span> <span style="color:#8b949e;font-size:11px;">KB/s</span></span>';
   html += '<span style="color:#8b949e;font-size:11px;">(' + (d.method === 'socks' ? 'SOCKS5' : 'interface') + ')</span>';
   html += '</div>';
   el.className = '';
@@ -1805,23 +1811,23 @@ function tunnelTestSite(btn) {
       return;
     }
     if (d.ok) { renderSiteTest(d); }
-    else { el.innerHTML = '<span style="color:#f85149;">Ошибка: ' + (d.error || 'неизвестная') + '</span>'; }
-  }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.innerHTML = '<span style="color:#f85149;">Ошибка: ' + e.message + '</span>'; });
+    else { el.textContent = 'Ошибка: ' + (d.error || 'неизвестная'); }
+  }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.textContent = 'Ошибка: ' + e.message; });
 }
 
 function renderSpeedTest(d) {
   var el = document.getElementById('tunnelTestResult');
   if (!d.ok) {
-    el.innerHTML = '<span style="color:#f85149;">Ошибка: ' + (d.error || 'неизвестная') + '</span>';
+    el.textContent = 'Ошибка: ' + (d.error || 'неизвестная');
     return;
   }
-  var speedKB = d.speed;
+  var speedKB = Number(d.speed);
   var speedMB = (speedKB / 1024).toFixed(1);
   var speedColor = speedKB > 1024 ? '#3fb950' : (speedKB > 100 ? '#f0883e' : '#f85149');
   var html = '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;">';
-  html += '<span>IP: <span style="color:#3fb950;font-weight:bold;">' + d.ip + '</span></span>';
+  html += '<span>IP: <span style="color:#3fb950;font-weight:bold;">' + traceEsc(d.ip) + '</span></span>';
   html += '<span>Входящая скорость: <span style="color:' + speedColor + ';font-weight:bold;">' + speedMB + ' MB/s</span> <span style="color:#8b949e;">(' + speedKB + ' KB/s)</span></span>';
-  html += '<span>Время: <span style="color:#8b949e;">' + d.time + 's</span></span>';
+  html += '<span>Время: <span style="color:#8b949e;">' + traceEsc(d.time) + 's</span></span>';
   html += '</div>';
   el.className = '';
   el.innerHTML = html;
@@ -1857,8 +1863,8 @@ function tunnelSpeedTest(btn) {
       return;
     }
     if (d.ok) { renderSpeedTest(d); }
-    else { el.innerHTML = '<span style="color:#f85149;">Ошибка: ' + (d.error || 'неизвестная') + '</span>'; }
-  }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.innerHTML = '<span style="color:#f85149;">' + (e.name === 'AbortError' ? 'Превышено время ожидания (90с)' : 'Ошибка: ' + e.message) + '</span>'; });
+    else { el.textContent = 'Ошибка: ' + (d.error || 'неизвестная'); }
+  }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.textContent = e.name === 'AbortError' ? 'Превышено время ожидания (90с)' : 'Ошибка: ' + e.message; });
 }
 
 /* ========== HOSTS ========== */
@@ -1870,7 +1876,7 @@ function loadHosts() {
   showProgress(0, 'Загрузка списка доменов');
   api('/cgi-bin/manage.sh?action=hosts', function(d){
     hideProgress();
-    if (!d.ok) { el.innerHTML = '<div class="status status-err">' + (d.error||'error') + '</div>'; return; }
+    if (!d.ok) { el.innerHTML = '<div class="status status-err">' + traceEsc(d.error||'error') + '</div>'; return; }
     if (!d.hosts || !d.hosts.length) { el.innerHTML = '<div class="status" style="color:#8b949e;">Список пуст</div>'; return; }
     el.innerHTML = '';
     allHosts = d.hosts;
@@ -2991,6 +2997,14 @@ function loadAdguardStatus() {
   });
 }
 
+function adguardSetupLink(el, data) {
+  if (!data.need_setup || !/^https?:\/\/[\w.-]+:3000\/?$/.test(data.setup_url)) return;
+  var link = document.createElement('a');
+  link.href = data.setup_url; link.target = '_blank'; link.rel = 'noopener';
+  link.textContent = 'открыть настройку AdGuard';
+  el.append(' — ', link);
+  try { window.open(link.href, '_blank', 'noopener'); } catch (e) {}
+}
 function adguardInstall(btn) {
   var label = (btn.textContent || '').trim();
   if (label === 'Удалить') {
@@ -3033,10 +3047,7 @@ function adguardInstall(btn) {
           if (!j || !j.ok) { el2.className = 'msg err'; el2.textContent = log || 'Ошибка установки'; return; }
           el2.className = 'msg ok';
           el2.textContent = j.msg || 'Установлен';
-          if (j.need_setup && j.setup_url) {
-            el2.innerHTML = (j.msg || 'Установлен') + ' — <a href="' + j.setup_url + '" target="_blank" rel="noopener" style="color:#58a6ff;">открыть настройку AdGuard</a>';
-            try { window.open(j.setup_url, '_blank', 'noopener'); } catch (e) {}
-          }
+          adguardSetupLink(el2, j);
         },
         done: function(){ loadAdguardStatus(); loadSystemStatus(); }
       });
@@ -3047,10 +3058,7 @@ function adguardInstall(btn) {
       el.textContent = d.msg || 'Установлен';
       loadAdguardStatus();
       loadSystemStatus();
-      if (d.need_setup && d.setup_url) {
-        el.innerHTML = (d.msg || 'Установлен') + ' — <a href="' + d.setup_url + '" target="_blank" rel="noopener" style="color:#58a6ff;">открыть настройку AdGuard</a>';
-        try { window.open(d.setup_url, '_blank', 'noopener'); } catch (e) {}
-      }
+      adguardSetupLink(el, d);
     } else {
       el.className = 'msg err';
       el.textContent = d.error || 'Ошибка';
@@ -3148,8 +3156,8 @@ function vpnPoll(task, n, btn, title, opts) {
     api('/cgi-bin/manage.sh?action=vpn_progress&task=' + task, function(p){
       if (!p.ok) { vpnPoll(task, n + 1, btn, title, opts); return; }
       if (p.running) {
-        el.className = '';
-        el.innerHTML = '<span style="color:#8b949e;">' + title + '... (' + (n + 1) + '×4с)</span>';
+        el.className = 'msg pending';
+        el.textContent = title + '... (' + (n + 1) + '×4с)';
         vpnPoll(task, n + 1, btn, title, opts);
         return;
       }
@@ -3163,7 +3171,7 @@ function vpnPoll(task, n, btn, title, opts) {
         el.textContent = log || (title + ' завершена успешно');
       } else {
         el.className = 'msg err';
-        el.textContent = log || (title + ' завершилась с ошибкой (код ' + (p.rc || '?') + ')');
+        el.textContent = 'Ошибка: ' + title + ' (код ' + (p.rc || '?') + ')' + (log ? '\n' + log : '');
       }
       if (opts.done) opts.done(); else { loadSystemStatus(); loadVpnInterfaces(); }
     }, 15000);
@@ -3231,13 +3239,13 @@ function awgFileSelected(input) {
     return;
   }
   var el = document.getElementById('vpnSetupMsg');
-  el.innerHTML = '<span style="color:#8b949e;">Чтение файла ' + file.name + '...</span>';
+  el.textContent = 'Чтение файла ' + file.name + '...';
   // Показываем имя файла в поле ввода (контент храним в переменной)
   document.getElementById('awgLink').value = '📁 ' + file.name;
   var reader = new FileReader();
   reader.onload = function(e) {
     window._awgFileContent = e.target.result;
-    el.innerHTML = '<span style="color:#3fb950;">Файл: ' + file.name + ' (' + e.target.result.length + ' симв). Нажмите AmneziaWG.</span>';
+    el.textContent = 'Файл: ' + file.name + ' (' + e.target.result.length + ' симв). Нажмите AmneziaWG.';
   };
   reader.onerror = function() {
     el.innerHTML = '<span style="color:#f85149;">Ошибка чтения файла</span>';
@@ -3408,12 +3416,23 @@ function doRestore(btn) {
   });
 }
 
+function downloadSnapshot(j, el) {
+  var a = document.createElement('a');
+  a.href = j.url + (j.url.indexOf('?') < 0 ? '?' : '&') + 'token=' + encodeURIComponent(AUTH_TOKEN) + '&t=' + Date.now();
+  a.download = (j.name || 'kvas_backup') + '.tar.gz';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  el.className = 'msg ok';
+  el.textContent = 'Скачивание запрошено. Содержимое архива:\n' + (j.files || '');
+  setTimeout(function(){ api('/cgi-bin/manage.sh?action=backup_cleanup&id=' + encodeURIComponent(j.name), function(){}); }, 60000);
+}
+
 function doBackupDownload(btn) {
   var el = document.getElementById('sysMsg');
-  el.innerHTML = '<span style="color:#8b949e;">Создание архива...</span>';
-  loadingBtn(btn, true);
+  el.className = 'msg pending';
+  el.textContent = 'Создание архива...';
   apiBtn('/cgi-bin/manage.sh?action=backup_download', btn, function(d){
-    loadingBtn(btn, false);
     if (d.ok && d.pending) {
       // v640: backup+tar в фоне — опрашиваем vpn_progress, счётчик (N×4с)
       if (btn) loadingBtn(btn, true);
@@ -3423,30 +3442,14 @@ function doBackupDownload(btn) {
           var j; try { j = JSON.parse(log); } catch (e) { j = null; }
           var el2 = document.getElementById('sysMsg');
           if (!j || !j.ok) { el2.className = 'msg err'; el2.textContent = log || 'Ошибка создания архива'; return; }
-          var a = document.createElement('a');
-          a.href = j.url + '?t=' + Date.now();
-          a.download = (j.name || 'kvas_backup') + '.tar.gz';
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          el2.className = 'msg ok';
-          el2.innerHTML = '<b>Архив скачан</b><br><b>Файлы в архиве:</b><pre style="font-size:11px;white-space:pre-wrap;max-height:200px;overflow-y:auto;margin-top:4px;">' + String(j.files || '').replace(/\\n/g, '\n') + '</pre>';
-          setTimeout(function(){ api('/cgi-bin/manage.sh?action=backup_cleanup', function(){}); }, 60000);
+          downloadSnapshot(j, el2);
         },
         done: function(){}
       });
       return;
     }
     if (d.ok) {
-      var a = document.createElement('a');
-      a.href = d.url + '?t=' + Date.now();
-      a.download = (d.name || 'kvas_backup') + '.tar.gz';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      el.className = 'msg ok';
-      el.innerHTML = '<b>Архив скачан</b><br><b>Файлы в архиве:</b><pre style="font-size:11px;white-space:pre-wrap;max-height:200px;overflow-y:auto;margin-top:4px;">' + String(d.files || '').replace(/\\n/g, '\n') + '</pre>';
-      setTimeout(function(){ api('/cgi-bin/manage.sh?action=backup_cleanup', function(){}); }, 60000);
+      downloadSnapshot(d, el);
     } else {
       el.className = 'msg err';
       el.textContent = d.error || 'Ошибка создания архива';
@@ -3463,23 +3466,30 @@ function doRestoreUpload(btn) {
   input.onchange = function() {
     var file = input.files[0];
     if (!file) return;
-    el.innerHTML = '<span style="color:#8b949e;">Восстановление из ' + file.name + '...</span>';
+    if (!file.size || file.size > 268435456) { el.className = 'msg err'; el.textContent = 'Выберите непустой архив до 256 МиБ.'; return; }
+    if (!confirm('Заменить текущие настройки данными из ' + file.name + '? Используйте только свои доверенные копии: архив может содержать исполняемые файлы.')) return;
+    el.className = 'msg pending';
+    el.textContent = 'Загрузка и проверка ' + file.name + '...';
     loadingBtn(btn, true);
     var u = '/cgi-bin/manage.sh?action=restore_upload&token=' + AUTH_TOKEN;
     var ctrl = new AbortController();
-    var timer = setTimeout(function() { ctrl.abort(); }, 30000);
+    var timer = setTimeout(function() { ctrl.abort(); }, 240000);
     fetch(u, { method: 'POST', body: file, signal: ctrl.signal }).then(function(r) { return r.text(); }).then(function(t) {
       clearTimeout(timer); loadingBtn(btn, false);
       try { var d = JSON.parse(t) } catch(e) { d = { error: 'JSON parse error: ' + t.substring(0, 200) } }
-      if (d.ok) {
+      if (d.ok && d.pending) {
+        loadingBtn(btn, true);
+        el.textContent = 'Восстановление из архива...';
+        vpnPoll(d.task || 'restore', 0, btn, 'Восстановление из архива', { msgEl:'sysMsg', done:function(){ loadSystemStatus(); } });
+      } else if (d.ok) {
         el.className = 'msg ok';
-        el.innerHTML = '<b>Восстановлено</b><br><pre style="font-size:11px;white-space:pre-wrap;max-height:200px;overflow-y:auto;margin-top:4px;">' + String(d.output || '').replace(/\\n/g, '\n') + '</pre>';
+        el.textContent = 'Восстановлено\n' + (d.output || '');
         loadSystemStatus();
       } else {
         el.className = 'msg err';
         el.textContent = d.error || 'Ошибка восстановления';
       }
-    }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.textContent = 'Ошибка: ' + e.message; });
+    }).catch(function(e) { clearTimeout(timer); loadingBtn(btn, false); el.className = 'msg err'; el.textContent = 'Ошибка: ' + e.message; });
   };
   document.body.appendChild(input);
   input.click();
@@ -3526,9 +3536,10 @@ function fetchDevices() {
       el.className = 'device-item' + activeCls;
       el.dataset.ip = d.ip;
       el.innerHTML = '<input type="checkbox" class="cb"' + checked + '>' +
-        '<span class="ip">' + d.ip + '</span>' +
-        '<span class="name">' + (d.name || '-') + '</span>' +
+        '<span class="ip"></span><span class="name"></span>' +
         statusBadge + activityBadge;
+      el.querySelector('.ip').textContent = d.ip;
+      el.querySelector('.name').textContent = d.name || '-';
       el.onclick = function(e) { if (e.target.tagName === 'INPUT') return; var cb = el.querySelector('.cb'); cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); };
       el.querySelector('.cb').onchange = function() {
         el.className = 'device-item' + (this.checked ? ' active' : '');
@@ -3541,7 +3552,7 @@ function fetchDevices() {
     container.className = 'device-list' + (devices.length > 20 ? ' col3' : '');
     devSel.value = curVal;
   }).catch(function(err){
-    document.getElementById('deviceList').innerHTML = '<div class="status" style="text-align:center;color:#f85149;">Ошибка: ' + err.message + '</div>';
+    document.getElementById('deviceList').textContent = 'Ошибка: ' + err.message;
   });
 }
 

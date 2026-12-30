@@ -1,0 +1,271 @@
+#!/bin/sh
+# Один перечень для CLI, WebUI и удаления. Третье поле — старое имя в .kvas/backup.
+_backup_files() {
+    cat <<'FILES'
+etc/kvas.conf
+etc/kvas.list
+etc/kvas2.list
+etc/tags.list
+etc/kvas.aggregator
+var/kvas/aggregator.state
+etc/xray/kvas.json
+etc/xray/kvas.json.manual
+etc/hysteria/config.yaml file hysteria_config.yaml
+apps/kvas/hysteria/etc/conf/env.sh file hysteria_env.sh
+etc/awg/awg.conf
+apps/kvas/awg/etc/conf/env.sh awg.env.sh awg_env.sh
+etc/shadowsocks.json
+etc/dnsmasq.conf
+etc/dnsmasq.d/kvas.dnsmasq
+etc/dnscrypt-proxy.toml
+etc/AdGuardHome/AdGuardHome.yaml
+etc/AdGuardHome/kvas.ipset
+etc/init.d/S99adguardhome
+etc/adblock/ads.kvas.list
+etc/adblock/block.list
+etc/adblock/exception.list
+etc/adblock/sources.list
+etc/adblock/temporary.list
+etc/dnsmasq.d/kvas-parental.dnsmasq
+etc/kvas.failover.conf
+etc/inface_equals
+etc/hosts
+kvas_web_pass
+etc/kvas-failover-enabled flag
+etc/kvas-monitor-web-enabled flag
+var/kvas/list2.disabled flag
+var/kvas/svc.awg.disabled flag
+var/kvas/svc.hysteria.disabled flag
+var/kvas/svc.vless.disabled flag
+apps/kvas/hysteria/bin/hysteria elf hysteria_bin
+sbin/xray elf xray_bin
+apps/kvas/awg/bin/wireproxy elf wireproxy_bin
+bin/AdGuardHome elf
+FILES
+}
+
+_backup_transfer() {
+    local mode="$1" dir="$2" rel kind old name file src dst tmp n=0
+    while read -r rel kind old; do
+        file="/opt/$rel"
+        name=${rel##*/}
+        [ "$kind" != awg.env.sh ] || name=awg.env.sh
+        if [ "$mode" = save ]; then
+            src=$file; dst=$dir/$name
+            case "$name" in hysteria|wireproxy) [ -f "$src" ] || src=/opt/bin/$name;; esac
+        else
+            src=$dir/$name; dst=$file
+            [ "$mode" != restore ] || dst="$stage/$rel"
+            if [ ! -f "$src" ] && [ -n "$old" ] && [ -f "$dir/$old" ]; then src=$dir/$old; fi
+        fi
+        if [ ! -f "$src" ]; then
+            if [ "$mode" = restore ] && [ "$kind" = flag ] && [ -f "$dir/SHA256SUMS" ]; then
+                echo "$rel" >> "$journal" || return 1
+            fi
+            continue
+        fi
+        if [ "$kind" = elf ] && [ "$(head -c 4 "$src")" != "$(printf '\177ELF')" ]; then
+            echo "ОШИБКА: неверный формат $name" >&2; return 1
+        fi
+        n=$((n + 1))
+        [ "$mode" != check ] || continue
+        mkdir -p "${dst%/*}" || return 1
+        tmp="${dst}.tmp.$$"
+        if ! cp -p "$src" "$tmp" || ! mv -f "$tmp" "$dst"; then
+            rm -f "$tmp"; echo "ОШИБКА копирования: $name" >&2; return 1
+        fi
+        if [ "$mode" = restore ]; then
+            echo "$rel" >> "$journal" || return 1
+            case "$kind:$name" in elf:*|*:S99adguardhome) chmod 755 "$dst" || return 1;; esac
+        fi
+    done <<EOF
+$(_backup_files)
+EOF
+    [ "$n" -gt 0 ] || { echo 'Нет файлов КВАС для восстановления или копирования' >&2; return 1; }
+    [ "$mode" != restore ] || staged_count=$n
+}
+
+backup_snapshot() (
+    umask 077
+    dest=$1
+    mkdir -p "${dest%/*}" || exit 1
+    work=$(mktemp -d "${dest%/*}/.kvas-copy.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' EXIT
+    _backup_transfer save "$work" || exit 1
+    for svc in hysteria awg; do
+        init=/opt/etc/init.d/S99$svc
+        if [ -x "$init" ] && [ ! -f "$work/svc.$svc.disabled" ] && "$init" status >/dev/null 2>&1; then
+            touch "$work/$svc.running" || exit 1
+        fi
+    done
+    if [ -d /opt/etc/adblock/parental.d ]; then
+        cp -a /opt/etc/adblock/parental.d "$work/parental.d" || exit 1
+    fi
+    if [ -d /opt/etc/AdGuardHome/data ]; then
+        tar -czf "$work/AdGuardHome.data.tgz" -C /opt/etc/AdGuardHome data || exit 1
+    fi
+    [ -s "$work/kvas.conf" ] || { echo 'Нет конфигурации КВАС' >&2; exit 1; }
+    echo 1 > "$work/KVAS_FORMAT" || exit 1
+    (cd "$work" && _backup_hashes > SHA256SUMS) && backup_verify "$work" || exit 1
+    if [ -d "$dest" ]; then
+        [ ! -e "$dest.previous" ] && mv "$dest" "$dest.previous" || exit 1
+    fi
+    if ! mv "$work" "$dest"; then
+        [ ! -d "$dest.previous" ] || mv "$dest.previous" "$dest"
+        exit 1
+    fi
+    rm -rf "$dest.previous"
+)
+
+_backup_hashes() (
+    export LC_ALL=C
+    find . -type f ! -path ./SHA256SUMS | sort | while IFS= read -r f; do
+        sha256sum "$f" || exit 1
+    done
+)
+
+backup_archive_check() (
+    list=$(mktemp) || exit 1
+    trap 'rm -f "$list"' EXIT
+    tar -tvzf "$1" > "$list" && [ -s "$list" ] || exit 1
+    # GNU tar и BusyBox: только каталоги и обычные файлы.
+    awk '(!/^[-d]/ || NF < 6) {exit 1} {size+=$3} END {if(size>1073741824)exit 1}' "$list" || exit 1
+    tar -tzf "$1" > "$list" || exit 1
+    awk -v prefix="$2" '/^\// || /(^|\/)\.\.(\/|$)/ || (prefix && index($0,prefix)!=1) {exit 1}' "$list"
+)
+
+backup_verify() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -z "$(find "$1" ! -type f ! -type d -print | head -1)" ] || return 1
+    [ ! -e "$1/KVAS_FORMAT" ] || { [ -s "$1/SHA256SUMS" ] && [ "$(cat "$1/KVAS_FORMAT")" = 1 ]; } || return 1
+    if [ -f "$1/SHA256SUMS" ]; then
+        (cd "$1" && [ -s kvas.conf ] && [ -s SHA256SUMS ] && hashes=$(_backup_hashes) && [ "$hashes" = "$(LC_ALL=C sort -k2 SHA256SUMS)" ]) || {
+            echo 'ОШИБКА: резервная копия повреждена или неполна' >&2; return 1
+        }
+    elif [ ! -s "$1/kvas.conf" ] && [ ! -f "$1/kvas.list" ]; then
+        echo 'Нет конфигурации или списка КВАС' >&2; return 1
+    fi
+    if [ -e "$1/kvas.conf" ]; then
+        grep -Eq '^(APP_VERSION|APP_RELEASE|SETUP_FINISHED|INFACE_CLI|INFACE_ENT)=' "$1/kvas.conf" || { echo 'Неверный формат kvas.conf' >&2; return 1; }
+    fi
+    if [ -f "$1/AdGuardHome.data.tgz" ]; then
+        backup_archive_check "$1/AdGuardHome.data.tgz" data/ || return 1
+    fi
+    _backup_transfer check "$1"
+}
+
+_backup_stage_link() {
+    mkdir -p "$stage/${2%/*}" && ln -s "/opt/$1" "$stage/$2" && echo "$2" >> "$journal"
+}
+
+backup_apply() (
+    umask 077
+    dir=$1
+    backup_verify "$dir" || return 1
+    work=$(mktemp -d /opt/.kvas-apply.XXXXXX) || exit 1
+    stage=$work/new; journal=$work/files
+    trap 'rm -rf "$work"' EXIT
+    ver=$(get_config_value APP_VERSION); rel=$(get_config_value APP_RELEASE)
+    _backup_transfer restore "$dir" || return 1
+    if [ -f "$dir/kvas.conf" ]; then
+        # Версия относится к установленному пакету, а не к снимку.
+        KVAS_CONF_FILE=$stage/etc/kvas.conf
+        sed -i 's/\r$//' "$KVAS_CONF_FILE" || exit 1
+        for key in APP_VERSION APP_RELEASE; do
+            value=$ver; [ "$key" != APP_RELEASE ] || value=$rel
+            [ -n "$value" ] || continue
+            if grep -q "^$key=" "$KVAS_CONF_FILE"; then
+                sed -i "s/^$key=.*/$key=$value/" "$KVAS_CONF_FILE" || exit 1
+            else
+                [ -z "$(tail -c 1 "$KVAS_CONF_FILE")" ] || printf '\n' >> "$KVAS_CONF_FILE" || exit 1
+                printf '%s=%s\n' "$key" "$value" >> "$KVAS_CONF_FILE" || exit 1
+            fi
+        done
+    fi
+    if [ -d "$dir/parental.d" ]; then
+        mkdir -p "$stage/etc/adblock" && cp -a "$dir/parental.d" "$stage/etc/adblock/parental.d" && echo etc/adblock/parental.d >> "$journal" || exit 1
+    fi
+    if [ -f "$dir/AdGuardHome.data.tgz" ]; then
+        mkdir -p "$stage/etc/AdGuardHome" && tar -xzf "$dir/AdGuardHome.data.tgz" -C "$stage/etc/AdGuardHome" && echo etc/AdGuardHome/data >> "$journal" || exit 1
+    fi
+    if [ -f "$dir/AdGuardHome.yaml" ] && [ ! -f "$dir/S99adguardhome" ] && [ ! -f /opt/etc/init.d/S99adguardhome ] && [ -f /opt/apps/kvas/etc/init.d/S99adguard ]; then
+        _backup_stage_link apps/kvas/etc/init.d/S99adguard etc/init.d/S99adguardhome || exit 1
+    fi
+    for svc in hysteria awg; do
+        bin=hysteria; [ "$svc" != awg ] || bin=wireproxy
+        base=apps/kvas/$svc
+        [ -f "$stage/$base/bin/$bin" ] || continue
+        _backup_stage_link "$base/bin/$bin" "bin/$bin" || exit 1
+        [ -f "/opt/$base/etc/init.d/S99$svc" ] || { echo "Нет шаблона S99$svc" >&2; exit 1; }
+        _backup_stage_link "$base/etc/init.d/S99$svc" "etc/init.d/S99$svc" || exit 1
+    done
+    if [ -f "$stage/etc/xray/kvas.json" ] && [ -f /opt/apps/kvas/etc/init.d/S97xray ] && [ ! -f /opt/etc/init.d/S24xray ]; then
+        _backup_stage_link apps/kvas/etc/init.d/S97xray etc/init.d/S24xray || exit 1
+    fi
+    if [ -f "$stage/etc/kvas.conf" ] && grep -q '^INFACE_CLI=.' "$stage/etc/kvas.conf" && [ -f /opt/apps/kvas/bin/main/check_vpn ] && [ ! -e /opt/etc/cron.5mins/check_vpn ]; then
+        _backup_stage_link apps/kvas/bin/main/check_vpn etc/cron.5mins/check_vpn || exit 1
+    fi
+    # Подготовка всех каталогов до замены первого файла.
+    while IFS= read -r f; do
+        mkdir -p "$(dirname "/opt/$f")" "$(dirname "$work/old/$f")" || exit 1
+        case "$f" in etc/adblock/parental.d|etc/AdGuardHome/data) ;; *) [ ! -d "/opt/$f" ] || exit 1;; esac
+    done < "$journal"
+    done_files=''
+    rollback() {
+        trap '' HUP INT TERM
+        for f in $done_files; do
+            rm -rf "/opt/$f" || trap - EXIT
+            if [ -e "$work/old/$f" ] || [ -L "$work/old/$f" ]; then
+                mv "$work/old/$f" "/opt/$f" || { trap - EXIT; echo "Старые файлы: $work/old" >&2; }
+            fi
+        done
+        exit 1
+    }
+    trap rollback HUP INT TERM
+    while IFS= read -r f; do
+        if [ -e "/opt/$f" ] || [ -L "/opt/$f" ]; then
+            mv "/opt/$f" "$work/old/$f" || rollback
+        fi
+        done_files="$f $done_files"
+        if [ -e "$stage/$f" ] || [ -L "$stage/$f" ]; then
+            mv "$stage/$f" "/opt/$f" || rollback
+        fi
+    done < "$journal"
+    trap - HUP INT TERM
+    echo "Восстановлено файлов: $staged_count"
+    exit 0
+)
+
+# Только отсутствующие шлюзы КВАС. Настройки существующих интерфейсов принадлежат Keenetic.
+backup_restore_proxies() (
+    interfaces=''
+    for svc in vless hysteria awg; do
+        case "$svc" in
+            vless) [ -s "$1/kvas.json" ] || continue; name=Proxy21; port=1097;;
+            hysteria|awg)
+                if [ "$svc" = awg ]; then
+                    [ -s "$1/awg.conf" ] || continue
+                else
+                    [ -s "$1/config.yaml" ] || [ -s "$1/hysteria_config.yaml" ] || continue
+                fi
+                envfile=/opt/apps/kvas/$svc/etc/conf/env.sh
+                name=$(sed -n 's/^KEENETIC_PROXY_NAME=//p' "$envfile" | tr -d '"\r')
+                port=$(sed -n 's/^PROXY_LOCAL_PORT_SOCKS=//p' "$envfile" | tr -d '"\r');;
+        esac
+        printf '%s\n' "$name" | grep -Eq '^Proxy[0-9]+$' && [ "$port" -gt 0 ] && [ "$port" -le 65535 ] || exit 1
+        if [ -z "$interfaces" ]; then
+            interfaces=$(curl -fsS -m 10 localhost:79/rci/show/interface) || exit 1
+            printf '%s' "$interfaces" | jq -e 'any(.[]; .id? != null)' >/dev/null || exit 1
+        fi
+        printf '%s' "$interfaces" | jq -e --arg id "$name" 'any(.[]; .id==$id)' >/dev/null && continue
+        up=true; [ ! -f "/opt/var/kvas/svc.$svc.disabled" ] || up=false
+        data=$(jq -cn --arg name "$name" --arg desc "Kvas-proxy-$svc" --arg port "$port" --argjson up "$up" '
+          [{interface:{name:$name,description:$desc,proxy:{protocol:{proto:"socks5"},upstream:{host:"127.0.0.1",port:$port},"socks5-udp":true}}},
+           {interface:{name:$name,up:$up}},{system:{configuration:{save:true}}}]') || exit 1
+        result=$(curl -fsS -m 15 -d "$data" localhost:79/rci/) || exit 1
+        printf '%s' "$result" | jq -e 'all(.. | objects; .status != "error" and .level != "error")' >/dev/null || exit 1
+        interfaces=$(curl -fsS -m 10 localhost:79/rci/show/interface) || exit 1
+        printf '%s' "$interfaces" | jq -e --arg id "$name" 'any(.[]; .id==$id)' >/dev/null || exit 1
+        echo "Создан интерфейс $name"
+    done
+    exit 0
+)

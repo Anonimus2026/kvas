@@ -45,7 +45,7 @@ cmd_show_kvas_list(){
 # v703: SETUP_WIZARD_TODO — установка уже прошла в фоне (без терминала),
 # осталось показать мастер соединений; к upgrade/update/rollback тоже не касается.
 _kvas_gate=0
-if echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help|upgrade|update|rollback'; then
+if echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help|upgrade|update|rollback|^backup$|^restore$'; then
 	[ -z "$(get_config_value "SETUP_FINISHED")" ] && _kvas_gate=1
 	# явный `kvas setup` идёт по обычному диспетчеру (полная настройка),
 	# а не только к мастеру
@@ -87,8 +87,8 @@ case "${1}" in
 	setup|uninstall|pause|freeze|unpause|unfreeze) _require setup vpn vless route check monitor hosts ;;
 	show|list|search|find|purge|clear|import|export) _require vpn ;;
 	add|new|del|rm) _require vpn ;;
-	backup) : ;;
-	restore) _require vpn ;;
+	backup) _require backup ;;
+	restore) _require vpn backup ;;
 	tags|add_tags|del_tags) _require tags vpn ;;
  	vless) _require vless vpn ;;
 	aggregator) _require aggregator ;;
@@ -115,7 +115,7 @@ esac
 print_line
 case "${1}" in
 	setup)
-							cmd_install "${2}"
+							cmd_install "${2}" || exit 1
 							echo "Настройка пакета КВАС завершена!"
 							echo "Для удаления пакета наберите 'kvas uninstall'"
 							;;
@@ -232,61 +232,10 @@ case "${1}" in
 
 	backup)
 		BKPDIR="/opt/kvas_backup_$(date +%Y%m%d-%H%M%S)"
-		mkdir -p "$BKPDIR"
-		cp -f "$KVAS_LIST_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$KVAS_LIST2_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$TAGS_LIST_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$KVAS_CONF_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$HYSTERIA_CONFIG" "$BKPDIR/" 2>/dev/null
-		cp -f "$HYSTERIA_ENV_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$SHADOWSOCKS_CONF" "$BKPDIR/" 2>/dev/null
-		cp -f "$DNSMASQ_CONFIG" "$BKPDIR/" 2>/dev/null
-		cp -f "$DNSMASQ_IPSET_HOSTS" "$BKPDIR/" 2>/dev/null
-		cp -f "$DNSCRYPT_CONFIG" "$BKPDIR/" 2>/dev/null
-		cp -f "$ADGUARDHOME_CONFIG" "$BKPDIR/" 2>/dev/null
-		cp -f "$ADGUARD_IPSET_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$VLESS_CONFIG_FILE" "$BKPDIR/" 2>/dev/null
-		[ -f "$KVAS_WEB_PASS" ] && cp -f "$KVAS_WEB_PASS" "$BKPDIR/" 2>/dev/null
-		[ -f /opt/apps/kvas/hysteria/bin/hysteria ] && cp -f /opt/apps/kvas/hysteria/bin/hysteria "$BKPDIR/hysteria"
-		[ -f /opt/sbin/xray ] && cp -f /opt/sbin/xray "$BKPDIR/xray"
-		cp -f "$ADBLOCK_HOSTS_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$ADBLOCK_BLOCK_FILE" "$BKPDIR/" 2>/dev/null
-		cp -f "$ADBLOCK_LIST_EXCEPTION" "$BKPDIR/" 2>/dev/null
-		cp -f "$ADBLOCK_SOURCES_LIST" "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/awg/awg.conf ] && cp -f /opt/etc/awg/awg.conf "$BKPDIR/" 2>/dev/null
-		[ -f /opt/apps/kvas/awg/bin/wireproxy ] && cp -f /opt/apps/kvas/awg/bin/wireproxy "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/kvas.failover.conf ] && cp -f /opt/etc/kvas.failover.conf "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/inface_equals ] && cp -f /opt/etc/inface_equals "$BKPDIR/" 2>/dev/null
-		# --- полный охват: AdGuard service + data, feature flags, parental, hosts, awg env ---
-		[ -f /opt/etc/init.d/S99adguardhome ] && cp -f /opt/etc/init.d/S99adguardhome "$BKPDIR/" 2>/dev/null
-		[ -f /opt/bin/AdGuardHome ] && cp -f /opt/bin/AdGuardHome "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/hosts ] && cp -f /opt/etc/hosts "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/kvas-failover-enabled ] && cp -f /opt/etc/kvas-failover-enabled "$BKPDIR/" 2>/dev/null
-		[ -f /opt/etc/kvas-monitor-web-enabled ] && cp -f /opt/etc/kvas-monitor-web-enabled "$BKPDIR/" 2>/dev/null
-		[ -f /opt/apps/kvas/awg/etc/conf/env.sh ] && cp -f /opt/apps/kvas/awg/etc/conf/env.sh "$BKPDIR/awg.env.sh" 2>/dev/null
-		[ -f /opt/etc/adblock/temporary.list ] && cp -f /opt/etc/adblock/temporary.list "$BKPDIR/" 2>/dev/null
-		[ -d /opt/etc/adblock/parental.d ] && cp -a /opt/etc/adblock/parental.d "$BKPDIR/parental.d" 2>/dev/null
-		[ -f /opt/etc/dnsmasq.d/kvas-parental.dnsmasq ] && cp -f /opt/etc/dnsmasq.d/kvas-parental.dnsmasq "$BKPDIR/" 2>/dev/null
-		# AdGuardHome data (querylog/filters) — tar, чтобы не плодить файлы
-		if [ -d /opt/etc/AdGuardHome/data ]; then
-			tar -czf "$BKPDIR/AdGuardHome.data.tgz" -C /opt/etc/AdGuardHome data 2>/dev/null
-		fi
-		# magic ELF check для бинарников
-		for _bn in hysteria xray wireproxy AdGuardHome; do
-			[ -f "$BKPDIR/$_bn" ] || continue
-			_hdr=$(head -c 4 "$BKPDIR/$_bn" 2>/dev/null | grep -q "$(printf '\177ELF')" && echo 7f454c46 || :)
-			if [ "$_hdr" != "7f454c46" ]; then
-				echo "ВНИМАНИЕ: $_bn в бэкапе не ELF — пропущен"
-				rm -f "$BKPDIR/$_bn"
-			fi
-		done
-		_n=$(ls -A "$BKPDIR" 2>/dev/null | wc -l)
-		if [ "${_n:-0}" -eq 0 ]; then
-			echo "ОШИБКА: нечего сохранять"
-			rmdir "$BKPDIR" 2>/dev/null
-			exit 1
-		fi
+		BKPDIR="${BKPDIR}_$$"
+		backup_snapshot "$BKPDIR" || exit 1
 		echo "Резервная копия сохранена: $BKPDIR"
+		exit 0
 		;;
 	restore)
 		if [ -n "$2" ]; then
@@ -306,118 +255,28 @@ case "${1}" in
 				BKP=$(dirname "$_inner")
 			fi
 		fi
-		_restored=0
-		for _f in "$KVAS_LIST_FILE" "$KVAS_LIST2_FILE" "$TAGS_LIST_FILE" "$KVAS_CONF_FILE" "$HYSTERIA_CONFIG" "$HYSTERIA_ENV_FILE" "$SHADOWSOCKS_CONF" "$DNSMASQ_CONFIG" "$DNSMASQ_IPSET_HOSTS" "$DNSCRYPT_CONFIG" "$ADGUARDHOME_CONFIG" "$ADGUARD_IPSET_FILE" "$VLESS_CONFIG_FILE" "$ADBLOCK_HOSTS_FILE" "$ADBLOCK_BLOCK_FILE" "$ADBLOCK_LIST_EXCEPTION" "$ADBLOCK_SOURCES_LIST"; do
-			[ -z "$_f" ] && continue
-			_bn=$(basename "$_f" 2>/dev/null)
-			[ -z "$_bn" ] && continue
-			_b="${BKP}/${_bn}"
-			if [ -f "$_b" ]; then
-				mkdir -p "$(dirname "$_f")" 2>/dev/null
-				if cp -f "$_b" "$_f" 2>/dev/null; then
-					echo "Восстановлен: ${_bn}"
-					_restored=$((_restored + 1))
-				else
-					echo "ОШИБКА: не скопирован ${_bn}"
-				fi
-			fi
-		done
-		_f="$KVAS_WEB_PASS"; [ -n "$_f" ] && {
-			_bn=$(basename "$_f" 2>/dev/null)
-			[ -n "$_bn" ] && {
-				_b="${BKP}/${_bn}"
-				if [ -f "$_b" ]; then
-					mkdir -p "$(dirname "$_f")" 2>/dev/null
-					cp -f "$_b" "$_f" 2>/dev/null && echo "Восстановлен: ${_bn}" && _restored=$((_restored + 1))
-				fi
-			}
-		}
-		# hysteria: только ELF, с mkdir
-		if [ -f "${BKP}/hysteria" ]; then
-			_hdr=$(head -c 4 "${BKP}/hysteria" 2>/dev/null | grep -q "$(printf '\177ELF')" && echo 7f454c46 || :)
-			if [ "$_hdr" = "7f454c46" ]; then
-				mkdir -p /opt/apps/kvas/hysteria/bin
-				if cp -f "${BKP}/hysteria" /opt/apps/kvas/hysteria/bin/hysteria 2>/dev/null; then
-					chmod 755 /opt/apps/kvas/hysteria/bin/hysteria
-					echo "Восстановлен бинарник hysteria (ELF OK)"
-					_restored=$((_restored + 1))
-				else
-					echo "ОШИБКА: hysteria не скопирован"
-				fi
-			else
-				echo "ОШИБКА: hysteria в бэкапе не ELF — пропущен"
-			fi
-		fi
-		# xray binary
-		if [ -f "${BKP}/xray" ]; then
-			_hdr=$(head -c 4 "${BKP}/xray" 2>/dev/null | grep -q "$(printf '\177ELF')" && echo 7f454c46 || :)
-			if [ "$_hdr" = "7f454c46" ]; then
-				mkdir -p /opt/sbin
-				if cp -f "${BKP}/xray" /opt/sbin/xray 2>/dev/null; then
-					chmod 755 /opt/sbin/xray
-					echo "Восстановлен бинарник xray (ELF OK)"
-					_restored=$((_restored + 1))
-				fi
-			else
-				echo "ОШИБКА: xray в бэкапе не ELF — пропущен"
-			fi
-		fi
-		[ -f "${BKP}/awg.conf" ] && { mkdir -p /opt/etc/awg; cp -f "${BKP}/awg.conf" /opt/etc/awg/awg.conf 2>/dev/null && echo "Восстановлен: awg.conf" && _restored=$((_restored + 1)); }
-		[ -f "${BKP}/wireproxy" ] && {
-			_hdr=$(head -c 4 "${BKP}/wireproxy" 2>/dev/null | grep -q "$(printf '\177ELF')" && echo 7f454c46 || :)
-			if [ "$_hdr" = "7f454c46" ]; then
-				mkdir -p /opt/apps/kvas/awg/bin
-				cp -f "${BKP}/wireproxy" /opt/apps/kvas/awg/bin/wireproxy 2>/dev/null && chmod 755 /opt/apps/kvas/awg/bin/wireproxy && echo "Восстановлен бинарник wireproxy" && _restored=$((_restored + 1))
-			fi
-		}
-		[ -f "${BKP}/kvas.failover.conf" ] && cp -f "${BKP}/kvas.failover.conf" /opt/etc/kvas.failover.conf 2>/dev/null && echo "Восстановлен: kvas.failover.conf" && _restored=$((_restored + 1))
-		[ -f "${BKP}/inface_equals" ] && cp -f "${BKP}/inface_equals" /opt/etc/inface_equals 2>/dev/null && echo "Восстановлен: inface_equals" && _restored=$((_restored + 1))
-		# --- полный охват: AdGuard service + data, feature flags, parental, hosts, awg env ---
-		if [ -f "${BKP}/S99adguardhome" ]; then
-			cp -f "${BKP}/S99adguardhome" /opt/etc/init.d/S99adguardhome 2>/dev/null && chmod 755 /opt/etc/init.d/S99adguardhome && echo "Восстановлен: S99adguardhome" && _restored=$((_restored + 1))
-		elif [ -f /opt/apps/kvas/etc/init.d/S99adguard ]; then
-			# init отсутствует в старом бэкапе — разворачиваем из пакета, чтобы has_adguard_enable не падал
-			cp -f /opt/apps/kvas/etc/init.d/S99adguard /opt/etc/init.d/S99adguardhome 2>/dev/null && chmod 755 /opt/etc/init.d/S99adguardhome && echo "Восстановлен: S99adguardhome (из пакета)" && _restored=$((_restored + 1))
-		fi
-		if [ -f "${BKP}/AdGuardHome" ]; then
-			_hdr=$(head -c 4 "${BKP}/AdGuardHome" 2>/dev/null | grep -q "$(printf '\177ELF')" && echo 7f454c46 || :)
-			[ "$_hdr" = "7f454c46" ] && cp -f "${BKP}/AdGuardHome" /opt/bin/AdGuardHome 2>/dev/null && chmod 755 /opt/bin/AdGuardHome && echo "Восстановлен: AdGuardHome binary" && _restored=$((_restored + 1))
-		fi
-		[ -f "${BKP}/hosts" ] && cp -f "${BKP}/hosts" /opt/etc/hosts 2>/dev/null && echo "Восстановлен: hosts" && _restored=$((_restored + 1))
-		[ -f "${BKP}/kvas-failover-enabled" ] && cp -f "${BKP}/kvas-failover-enabled" /opt/etc/kvas-failover-enabled 2>/dev/null && echo "Восстановлен: kvas-failover-enabled" && _restored=$((_restored + 1))
-		[ -f "${BKP}/kvas-monitor-web-enabled" ] && cp -f "${BKP}/kvas-monitor-web-enabled" /opt/etc/kvas-monitor-web-enabled 2>/dev/null && echo "Восстановлен: kvas-monitor-web-enabled" && _restored=$((_restored + 1))
-		[ -f "${BKP}/awg.env.sh" ] && mkdir -p /opt/apps/kvas/awg/etc/conf && cp -f "${BKP}/awg.env.sh" /opt/apps/kvas/awg/etc/conf/env.sh 2>/dev/null && echo "Восстановлен: awg env.sh" && _restored=$((_restored + 1))
-		[ -f "${BKP}/temporary.list" ] && mkdir -p /opt/etc/adblock && cp -f "${BKP}/temporary.list" /opt/etc/adblock/temporary.list 2>/dev/null && echo "Восстановлен: temporary.list" && _restored=$((_restored + 1))
-		[ -d "${BKP}/parental.d" ] && mkdir -p /opt/etc/adblock/parental.d && cp -a "${BKP}/parental.d/." /opt/etc/adblock/parental.d/ 2>/dev/null && echo "Восстановлен: parental.d" && _restored=$((_restored + 1))
-		[ -f "${BKP}/kvas-parental.dnsmasq" ] && mkdir -p /opt/etc/dnsmasq.d && cp -f "${BKP}/kvas-parental.dnsmasq" /opt/etc/dnsmasq.d/kvas-parental.dnsmasq 2>/dev/null && echo "Восстановлен: kvas-parental.dnsmasq" && _restored=$((_restored + 1))
-		if [ -f "${BKP}/AdGuardHome.data.tgz" ]; then
-			mkdir -p /opt/etc/AdGuardHome 2>/dev/null
-			tar -xzf "${BKP}/AdGuardHome.data.tgz" -C /opt/etc/AdGuardHome 2>/dev/null && echo "Восстановлен: AdGuardHome data" && _restored=$((_restored + 1))
-		fi
-		if [ "${_restored}" -eq 0 ]; then
-			echo "ОШИБКА: в $BKP не найдено файлов для восстановления"
-			exit 1
-		fi
-		echo "Восстановлено файлов: ${_restored}"
+		backup_apply "$BKP" || exit 1
+		restored_from=$BKP
+		backup_restore_proxies "$BKP" || { echo 'Файлы восстановлены, но не удалось восстановить интерфейсы Keenetic'; exit 1; }
 		# Файлы на месте — пересоздаём NDM-хуки и поднимаем службы
 		home_dir=/opt/apps/kvas
 		hook_dir=$(get_hook_dir)
 		mkdir -p "/opt/etc/ndm/${hook_dir}" /opt/etc/ndm/iflayerchanged.d /opt/etc/ndm/ifcreated.d /opt/etc/ndm/ifdestroyed.d /opt/etc/ndm/netfilter.d
 		install_vpn_hook "$hook_dir" || exit 1
-		ln -sf "${home_dir}/etc/ndm/iflayerchanged.d/kvas-ips-reset" "/opt/etc/ndm/iflayerchanged.d/kvas-ips-reset"
-		ln -sf "${home_dir}/etc/ndm/ifcreated.d/kvas-iface-add" "/opt/etc/ndm/ifcreated.d/kvas-iface-add"
-		ln -sf "${home_dir}/etc/ndm/ifdestroyed.d/kvas-iface-del" "/opt/etc/ndm/ifdestroyed.d/kvas-iface-del"
-		ln -sf "${home_dir}/etc/ndm/netfilter.d/100-vpn-mark" "/opt/etc/ndm/netfilter.d/100-vpn-mark"
+		for hook in iflayerchanged.d/kvas-ips-reset ifcreated.d/kvas-iface-add ifdestroyed.d/kvas-iface-del netfilter.d/100-vpn-mark; do
+			ln -sf "${home_dir}/etc/ndm/$hook" "/opt/etc/ndm/$hook" || exit 1
+		done
 		echo "Хуки NDM пересозданы"
-		cmd_kvas_init "no_reset"
+		cmd_kvas_init "no_reset" || { echo 'Файлы восстановлены, но инициализация не удалась'; exit 1; }
 		# явно поднимаем AdGuard, если он был включён (has_adguard_enable требует init-файл)
 		if grep -q '^ADGUARD_ENABLE=true' /opt/etc/kvas.conf 2>/dev/null && [ -f /opt/etc/init.d/S99adguardhome ]; then
 			/opt/etc/init.d/S99adguardhome status 2>/dev/null | grep -qi alive || {
-				/opt/etc/init.d/S99adguardhome start >/dev/null 2>&1
+				/opt/etc/init.d/S99adguardhome start >/dev/null 2>&1 || exit 1
 				echo "AdGuardHome запущен после восстановления"
 			}
 		fi
 		echo "Сервисы перезапущены"
+		exit 0
 		;;
 
 	tags)

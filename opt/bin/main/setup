@@ -2,6 +2,7 @@
 . /opt/apps/kvas/bin/libs/main
 . /opt/apps/kvas/bin/libs/vpn
 . /opt/apps/kvas/bin/libs/vless
+. /opt/apps/kvas/bin/libs/backup
 
 # В случае проблем с инсталляцией пакета ставим в значение true
 ANSWER_AGH=n
@@ -100,7 +101,7 @@ restore_backup(){
 	description="${3}"
 
 #	Проверяем сохраняли ли ранее файлы конфигурации в архивную папку?
-	if [ -f "${backup_file}" ]; then
+	if [ "${defaults_only:-}" != 1 ] && [ -f "${backup_file}" ]; then
 #		warning "Обнаружен архивный файл ${description}..."
 		log_in_file "Файл ${description} ВОССТАНОВЛЕН из архива."
 		ready "Файл ${description} ${BLUE}восстановлен${NOCL}"
@@ -278,6 +279,18 @@ stop_crypt(){
 
 # восставившем архивные копии файлов конфигурации
 restore_backups(){
+    local defaults_only=${1:-0}
+    if [ "$defaults_only" = 1 ]; then
+        local KVAS_BACKUP_PATH=/dev/null
+    fi
+    if [ -d "$KVAS_BACKUP_PATH/snapshot" ]; then
+        backup_apply "$KVAS_BACKUP_PATH/snapshot"
+        return $?
+    fi
+	if [ -f "${KVAS_BACKUP_PATH}/kvas.conf" ] || [ -f "${KVAS_BACKUP_PATH}/SHA256SUMS" ]; then
+		backup_apply "${KVAS_BACKUP_PATH}"
+		return $?
+	fi
 	restore_backup "${KVAS_LIST_FILE_BACKUP}" "${KVAS_LIST_FILE}" "защищенного списка"
 	restore_backup "${KVAS_CONFIG_BACKUP}" "${KVAS_CONF_FILE}" "конфигурации пакета Квас"
 	restore_backup "${TAGS_LIST_BACKUP}" "${TAGS_LIST_FILE}" "списка заквасок"
@@ -329,44 +342,8 @@ restore_backups(){
 
 # Сохраняем все значимые файлы конфигурации пакета Квас
 save_backups(){
-	# Создаем директорию для бэкапа
-	local backup_dir="${KVAS_BACKUP_PATH}"
-	mkdir -p "${backup_dir}"
-
-	# Бэкап основных конфигов
-	backup_copy "${KVAS_CONF_FILE}" "${KVAS_CONFIG_BACKUP}"
-	backup_copy "${KVAS_LIST_FILE}" "${KVAS_LIST_FILE_BACKUP}"
-	backup_copy "${TAGS_LIST_FILE}" "${TAGS_LIST_BACKUP}"
-	backup_copy "${AGG_POOL_FILE}" "${AGG_POOL_BACKUP}"
-
-	# Бэкап hysteria конфига (если есть)
-	backup_copy "${HYSTERIA_CONFIG}" "${HYSTERIA_CONFIG_BACKUP}"
-	backup_copy "${HYSTERIA_ENV_FILE}" "${HYSTERIA_ENV_BACKUP}"
-	# Бэкап env wireproxy — RESOURCE_PROFILE/GOMAXPROCS и т.д. иначе слетают на дефолт при обновлении пакета
-	backup_copy "${AWG_ENV_FILE}" "${AWG_ENV_BACKUP}"
-	backup_copy "${KVAS_WEB_PASS}" "${KVAS_WEB_PASS_BACKUP}"
-
-	# Бэкап остальных конфигов
-	backup_copy "${ADGUARDHOME_CONFIG}" "${ADGUARDHOME_CONFIG_BACKUP}"
-	backup_copy "${ADGUARD_IPSET_FILE}" "${ADGUARD_IPSET_FILE_BACKUP}"
-
-	backup_copy "${SHADOWSOCKS_CONF}" "${SHADOWSOCKS_CONF_BACKUP}"
-
-	backup_copy "${DNSMASQ_CONFIG}" "${DNSMASQ_CONFIG_BACKUP}"
-	backup_copy "${DNSMASQ_IPSET_HOSTS}" "${DNSMASQ_IPSET_HOSTS_BACKUP}"
-
-	backup_copy "${DNSCRYPT_CONFIG}" "${DNSCRYPT_CONFIG_BACKUP}"
-	backup_copy "${VLESS_CONFIG_FILE}" "${VLESS_CONFIG_FILE_BACKUP}"
-
-	backup_copy "${ADBLOCK_HOSTS_FILE}" "${ADBLOCK_HOSTS_FILE_BACKUP}"
-	backup_copy "${ADBLOCK_SOURCES_LIST}" "${ADBLOCK_SOURCES_LIST_BACKUP}"
-	backup_copy "${ADBLOCK_LIST_EXCEPTION}" "${ADBLOCK_LIST_EXCEPTION_BACKUP}"
-	backup_copy "${ADBLOCK_BLOCK_FILE}" "${ADBLOCK_BLOCK_FILE_BACKUP}"
-
-	[ -f /opt/apps/kvas/hysteria/bin/hysteria ] && cp -f /opt/apps/kvas/hysteria/bin/hysteria "${backup_dir}/hysteria_bin" 2>/dev/null
-	[ -f /opt/sbin/xray ] && cp -f /opt/sbin/xray "${backup_dir}/xray_bin" 2>/dev/null
-	[ -f /opt/apps/kvas/awg/bin/wireproxy ] && cp -f /opt/apps/kvas/awg/bin/wireproxy "${backup_dir}/wireproxy_bin" 2>/dev/null
-
+	local backup_dir="${1:-$KVAS_BACKUP_PATH/snapshot}"
+	backup_snapshot "$backup_dir" || { echo 'Ошибка резервного копирования. Удаление отменено.' >&2; return 1; }
 	echo "Резервная копия сохранена в: ${backup_dir}"
 }
 
@@ -908,6 +885,7 @@ cmd_install(){
 #	Если режим обновления, то не спрашиваем про выбор соединения,
 #	а просто берем его из файла конфигурации Кваса
 	update_mode=${1:-false}
+	local restored_from=''
 
 	log_warning 'Установка пакета КВАС начата...'
 
@@ -925,11 +903,35 @@ cmd_install(){
 		[ -n "$(ls -A "${KVAS_BACKUP_PATH}" 2>/dev/null | grep -v '^kvas\.list$' | head -n 1)" ]; then
 		_kvas_backup_real=1
 	fi
+	# Проверка до переустановки DNS, изменения конфигурации и сброса сетевых правил.
+	local _kvas_do_restore=n candidate=$KVAS_BACKUP_PATH
+	if [ -d "$KVAS_BACKUP_PATH/snapshot" ]; then
+		candidate=$KVAS_BACKUP_PATH/snapshot
+	fi
+	if [ "$update_mode" = true ]; then
+		_kvas_do_restore=y
+	elif [ "$_kvas_backup_real" = 1 ]; then
+		if [ -d /opt/kvas_uninstall_backup ] && { [ ! -d "$KVAS_BACKUP_PATH/snapshot" ] || [ /opt/kvas_uninstall_backup -nt "$KVAS_BACKUP_PATH/snapshot" ]; }; then
+			candidate=/opt/kvas_uninstall_backup
+		fi
+		print_line
+		echo "Обнаружена резервная копия конфигурации KVAS: $candidate"
+		ls -l "$candidate" 2>/dev/null | sed 's/^/    /'
+		read_ynq_timer "Восстановить настройки из бэкапа? (нет — старт с конфигов по умолчанию)" _kvas_do_restore N 30
+		case "$_kvas_do_restore" in [qQ]) return 1;; esac
+	fi
+	case "$_kvas_do_restore" in
+		[yY])
+			if [ "$candidate" != "$KVAS_BACKUP_PATH" ] || [ -f "$candidate/kvas.conf" ] || [ -f "$candidate/SHA256SUMS" ]; then
+				backup_verify "$candidate" || { echo 'Ошибка проверки резервной копии'; return 1; }
+				restored_from=$candidate
+			fi;;
+	esac
 
 	# v645: сохраняем kvas.list в ПОСТОЯННЫЙ бэкап до любых удалений.
 	# list__backup писал в /tmp (volatile) — после ребута список терялся.
 	# rm_dir /opt/etc/.kvas ниже стирал постоянный бэкап при свежем setup.
-	if [ -f "${KVAS_LIST_FILE}" ]; then
+	if [ -f "${KVAS_LIST_FILE}" ] && [ "$_kvas_backup_real" = 0 ]; then
 		mkdir -p "${KVAS_BACKUP_PATH}" 2>/dev/null
 		if [ ! -f "${KVAS_LIST_FILE_BACKUP}" ] || [ "${KVAS_LIST_FILE}" -nt "${KVAS_LIST_FILE_BACKUP}" ]; then
 			cp -f "${KVAS_LIST_FILE}" "${KVAS_LIST_FILE_BACKUP}" 2>/dev/null && \
@@ -996,20 +998,19 @@ cmd_install(){
 	# v702: при чистой установке Proxy-шлюз готовит мастер настройки — и только
 	# если он нужен выбранным соединениям (vless/aggregator/hysteria/awg).
 	# При обновлении (kvas setup true) — как раньше, без мастера.
-	if [ "${update_mode}" = "true" ]; then
+	if [ "${update_mode}" = "true" ] && [ -z "$restored_from" ]; then
 		cmd_install_proxy_package || return 1
 	fi
 
 	mkdir -p "${KVAS_BACKUP_PATH}"
 	cat /dev/null > "${INSTALL_LOG}"
 
-	[ -d "/opt/etc/ndm/iflayerchanged.d" ] || mkdir -p /opt/etc/ndm/iflayerchanged.d
+	mkdir -p /opt/etc/ndm/iflayerchanged.d /opt/etc/ndm/ifcreated.d /opt/etc/ndm/ifdestroyed.d /opt/etc/ndm/netfilter.d || return 1
 	hook_dir=$(get_hook_dir); home_dir=/opt/apps/kvas
 	install_vpn_hook "$hook_dir" || return 1
-	ln -sf "${home_dir}/etc/ndm/iflayerchanged.d/kvas-ips-reset" "/opt/etc/ndm/iflayerchanged.d/kvas-ips-reset"
-	ln -sf "${home_dir}/etc/ndm/ifcreated.d/kvas-iface-add" "/opt/etc/ndm/ifcreated.d/kvas-iface-add"
-	ln -sf "${home_dir}/etc/ndm/ifdestroyed.d/kvas-iface-del" "/opt/etc/ndm/ifdestroyed.d/kvas-iface-del"
-	ln -sf "${home_dir}/etc/ndm/netfilter.d/100-vpn-mark" "/opt/etc/ndm/netfilter.d/100-vpn-mark"
+	for hook in iflayerchanged.d/kvas-ips-reset ifcreated.d/kvas-iface-add ifdestroyed.d/kvas-iface-del netfilter.d/100-vpn-mark; do
+		ln -sf "${home_dir}/etc/ndm/$hook" "/opt/etc/ndm/$hook" || return 1
+	done
 
 	check_crypto_ssr_libs
 
@@ -1047,45 +1048,25 @@ cmd_install(){
 		#------------------------------------------------------
 		# ВОССТАНАВЛИВАЕМ ФАЙЛ СО СПИСКОМ РАЗБЛОКИРОВКИ
 		#------------------------------------------------------
-		# Спрашиваем, восстанавливать ли из бэкапа (иначе — конфиги по умолчанию)
-		_kvas_do_restore='n'
-		if [ "${update_mode}" = "true" ]; then
-			_kvas_do_restore='y'
-		elif [ "${_kvas_backup_real}" = 1 ]; then
-			print_line
-			echo "Обнаружена резервная копия конфигурации KVAS:"
-			# показываем, что именно лежит в бэкапе (с датами файлов)
-			ls -l "${KVAS_BACKUP_PATH}" 2>/dev/null | sed 's/^/    /'
-			[ -d /opt/kvas_uninstall_backup ] && \
-				echo "Также найдена копия полного удаления: /opt/kvas_uninstall_backup"
-			read_ynq_timer "Восстановить настройки из бэкапа? (нет — старт с конфигов по умолчанию)" _kvas_do_restore N 30
-			case "${_kvas_do_restore}" in [qQ]) exit 1;; esac
-		fi
 		case "${_kvas_do_restore}" in
 			[yY])
-				restore_backups
-				if [ -d /opt/kvas_uninstall_backup ]; then
-					ready "Восстанавливаем из бэкапа полного удаления..."
-					mkdir -p "${KVAS_BACKUP_PATH}"
-					cp -rf /opt/kvas_uninstall_backup/* "${KVAS_BACKUP_PATH}/" 2>/dev/null
-					restore_backups
-					rm -rf /opt/kvas_uninstall_backup 2>/dev/null
-					when_ok
+				if [ -n "$restored_from" ]; then
+					backup_apply "$restored_from" || return 1
+					backup_restore_proxies "$restored_from" || { echo 'Не удалось восстановить интерфейсы Keenetic'; return 1; }
+				else
+					restore_backups || return 1
 				fi
 			;;
 			*)
 				echo "Восстановление пропущено — используем конфиги по умолчанию."
-				# временно прячем бэкап, чтобы restore_backups взял дефолты, потом возвращаем (бэкап не удаляем)
-				[ -d "${KVAS_BACKUP_PATH}" ] && mv "${KVAS_BACKUP_PATH}" "${KVAS_BACKUP_PATH}.preserved" 2>/dev/null
-				_ubk=0; [ -d /opt/kvas_uninstall_backup ] && { _ubk=1; mv /opt/kvas_uninstall_backup /opt/kvas_uninstall_backup.preserved 2>/dev/null; }
-				restore_backups
-				[ -d "${KVAS_BACKUP_PATH}.preserved" ] && mv "${KVAS_BACKUP_PATH}.preserved" "${KVAS_BACKUP_PATH}" 2>/dev/null
-				[ "${_ubk}" = 1 ] && [ -d /opt/kvas_uninstall_backup.preserved ] && mv /opt/kvas_uninstall_backup.preserved /opt/kvas_uninstall_backup 2>/dev/null
+				restore_backups 1 || return 1
 			;;
 		esac
 
-		set_config_value APP_VERSION "${new_ver}"
-		set_config_value APP_RELEASE "${new_rel}"
+		if [ -z "$restored_from" ]; then
+			set_config_value APP_VERSION "${new_ver}"
+			set_config_value APP_RELEASE "${new_rel}"
+		fi
 		#------------------------------------------------------
 
 		inface_entware=$(get_config_value INFACE_ENT)
@@ -1110,7 +1091,7 @@ cmd_install(){
 			switch_vpn_on "${inface_entware}" "${cli_inface}"
 			XRAY_INIT="$_XRAY_INIT_SAVE"
 #			Убеждаемся что xray запущен (service_action игнорирует XRAY_INIT)
-			service_action S97xray start > /dev/null 2>&1
+			[ -f /opt/var/kvas/svc.vless.disabled ] || service_action S97xray start > /dev/null 2>&1
 		fi
 
 	else
@@ -1122,7 +1103,12 @@ cmd_install(){
 	#------------------------------------------------------
 	# AdGuard Home
 	#------------------------------------------------------
-	setup_adguard
+	if [ -n "$restored_from" ]; then
+		ANSWER_AGH=n
+		[ "$(get_config_value ADGUARD_ENABLE)" != true ] || ANSWER_AGH=y
+	else
+		setup_adguard
+	fi
 
 	#----------------------------------------------------------
 	#
@@ -1145,13 +1131,19 @@ cmd_install(){
 		# DNSMASQ
 		# При обновлении не заменяем конфиг — dnsmasq уже работает
 		#------------------------------------------------------
-		if [ "${update_mode}" != "true" ] || ! [ -f "${DNSMASQ_CONFIG}" ] || grep -q '@' "${DNSMASQ_CONFIG}" 2>/dev/null; then
+		if [ -n "$restored_from" ] && [ -s "$restored_from/dnsmasq.conf" ]; then
+			dnsmasq_install restore || return 1
+		elif [ "${update_mode}" != "true" ] || ! [ -f "${DNSMASQ_CONFIG}" ] || grep -q '@' "${DNSMASQ_CONFIG}" 2>/dev/null; then
 			dnsmasq_install 'install'
 		fi
 		#------------------------------------------------------
 		# DNSCRYPT-PROXY2
 		#------------------------------------------------------
-		dns_crypt_install
+		if [ -n "$restored_from" ] && [ -s "$restored_from/dnscrypt-proxy.toml" ]; then
+			dns_crypt_install restore || return 1
+		else
+			dns_crypt_install
+		fi
 		log_in_file "Шифрование DNS трафика (dnscrypt-proxy2) ВКЛЮЧЕНО."
 		#------------------------------------------------------
 		# Блокировка рекламы
@@ -1264,7 +1256,7 @@ cmd_install(){
 	fi
 
 	# финальный init в стабильном состоянии (эквивалент ручного kvas init)
-	cmd_kvas_init "no_reset" >/dev/null 2>&1
+	cmd_kvas_init "no_reset" >/dev/null 2>&1 || { echo 'Ошибка итоговой инициализации КВАС'; return 1; }
 
 	log_warning 'Установка пакета КВАС завершена'
 
@@ -1374,16 +1366,13 @@ cmd_uninstall() {
 
 	if echo "${answer}" | grep -qi y ; then
 		if [ "${rm_type}" = full ]; then
-			save_backups
-			BKPDIR="/opt/kvas_uninstall_backup"
-			rm -rf "$BKPDIR" 2>/dev/null && mkdir -p "$BKPDIR"
-			[ -d /opt/etc/.kvas/backup ] && cp -rf /opt/etc/.kvas/backup/* "$BKPDIR/" 2>/dev/null
+			save_backups /opt/kvas_uninstall_backup || exit 1
 			mess="Удаляем все архивные данные и все зависимые пакеты..."
 			rm -f /opt/etc/init.d/K56dnsmasq  /opt/etc/init.d/K09dnscrypt-proxy2
 		elif [ "${rm_type}" = develop ] ; then
 			all_services_rm_develop_mode
 		else
-			save_backups
+			save_backups || exit 1
 			mess="Удаляем все архивные данные, зависимые пакеты оставляем."
 		fi
 		[ -z "${sure}" ] && print_line
@@ -1401,6 +1390,8 @@ cmd_uninstall() {
 		fi
 		{
 			[ -f /opt/etc/init.d/S99hysteria ] && /opt/etc/init.d/S99hysteria stop 2>/dev/null
+			[ -f /opt/etc/init.d/S99awg ] && /opt/etc/init.d/S99awg stop 2>/dev/null
+			[ -f /opt/etc/init.d/S24xray ] && /opt/etc/init.d/S24xray stop 2>/dev/null
 			[ -f /opt/etc/init.d/S97xray ] && /opt/etc/init.d/S97xray stop 2>/dev/null
 			[ -f /opt/etc/init.d/S99adguardhome ] && /opt/etc/init.d/S99adguardhome stop 2>/dev/null
 			[ -f /opt/etc/init.d/S22shadowsocks ] && /opt/etc/init.d/S22shadowsocks stop 2>/dev/null

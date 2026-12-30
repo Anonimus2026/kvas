@@ -49,7 +49,7 @@ update_iptables(){
 		_fw_out=$(ip4_firewall_set_all_rules 2>&1)
 		local _fw_rc=$?
 		[ "${_fw_rc}" -ne 0 ] && [ -n "${_fw_out}" ] && log_error "update_iptables: ${_fw_out}"
-		[ "${_fw_rc}" -eq 0 ] && when_ok "УСПЕШНО" || when_bad "ОШИБКА"
+		[ "${_fw_rc}" -eq 0 ] && when_ok "УСПЕШНО" || { when_bad "ОШИБКА"; return 1; }
 	else
 		when_ok "УСПЕШНО"
 	fi
@@ -71,14 +71,16 @@ update_ipset(){
 	stage="${1}"
 
 	ready "${prefix}Заполняем ipset таблицу данными из защищенного списка"
-	/opt/apps/kvas/bin/main/ipset &> /dev/null && when_ok "УСПЕШНО" || when_bad "ОШИБКА"
+	local ipset_failed=0
+	/opt/apps/kvas/bin/main/ipset &> /dev/null && when_ok "УСПЕШНО" || { when_bad "ОШИБКА"; ipset_failed=1; }
 	log_info "update_ipset: заполнение ipset из списка (stage=${stage:-?})"
 
 	if [ -f /opt/etc/init.d/S56dnsmasq ] ; then
-		refresh_dnsmasq_ipset_table
+		refresh_dnsmasq_ipset_table || return 1
 	else
-		refresh_adguard_ipset_table
+		refresh_adguard_ipset_table || return 1
 	fi
+	[ "$ipset_failed" = 0 ]
 }
 
 # ------------------------------------------------------------------------------------------
@@ -154,6 +156,7 @@ reset_all_connection(){
 #	    initd		- обновить время при установке пакета
 # ------------------------------------------------------------------------------------------
 cmd_kvas_init(){
+	local _init_failed=0
 
 	stage="${1:-no}"
 	prefix=''
@@ -168,8 +171,8 @@ cmd_kvas_init(){
 			reset_all_connection
 	fi
 
-	update_iptables
-	update_ipset "${stage}"
+	update_iptables || _init_failed=1
+	update_ipset "${stage}" || _init_failed=1
 	update_adblock
 
 	# Keenetic NDM — пересоздание VPN iptables правил (routing table + mangle)
@@ -177,10 +180,11 @@ cmd_kvas_init(){
 	# но после чистой установки его нужно вызвать вручную
 	# 100-vpn-mark требует env vars type=iptables table=mangle
 	[ -x "/opt/etc/ndm/netfilter.d/100-vpn-mark" ] && {
-		type=iptables table=mangle /opt/etc/ndm/netfilter.d/100-vpn-mark 2>/dev/null
+		type=iptables table=mangle /opt/etc/ndm/netfilter.d/100-vpn-mark 2>/dev/null || _init_failed=1
 	}
 
-	[ "${stage}" = initd ] && update_time || all_services_restart
+	[ "${stage}" = initd ] && update_time || all_services_restart || _init_failed=1
+	[ -z "${restored_from:-}" ] || [ "$_init_failed" = 0 ]
 
 	#log_alert "${prefix}Сброс пакета КВАС в исходное состояние ЗАВЕРШЕН!"
 
@@ -437,41 +441,54 @@ service_restart(){
 				log_error "[${srv_initd}] ${_l}"
 			done
 		fi
+		return 1
 	fi
+	return 0
 }
 
 all_services_restart() {
+	local failed=0
 	local _cli=$(get_config_value 'INFACE_CLI')
+	if [ -n "${restored_from:-}" ]; then
+		local svc init
+		for svc in hysteria awg vless; do
+			[ -f "/opt/var/kvas/svc.$svc.disabled" ] || continue
+			init=/opt/etc/init.d/S99$svc
+			[ "$svc" != vless ] || init=/opt/etc/init.d/S24xray
+			if [ -x "$init" ]; then
+				"$init" stop >/dev/null 2>&1 || failed=1
+			fi
+		done
+	fi
 
 	if has_adguard_enable ; then
 		log_warning 'Перезапуск DNS сервера AdGuardHome'
-		service_restart 'DNS сервер AdGuardHome' 'S99adguardhome'
+		service_restart 'DNS сервер AdGuardHome' 'S99adguardhome' || failed=1
 	else
 		log_warning 'Перезапуск служб DNS'
-		service_restart 'DNS сервер DNSMasq'  'S56dnsmasq'
-		service_restart 'DNS сервер DNSCrypt' 'S09dnscrypt-proxy2'
+		service_restart 'DNS сервер DNSMasq'  'S56dnsmasq' || failed=1
+		service_restart 'DNS сервер DNSCrypt' 'S09dnscrypt-proxy2' || failed=1
 	fi
 
 	# Hysteria — при основном Proxy41/t2s41 ИЛИ по маркеру «была запущена до обновления»
 	_h_restore=''
+	[ -z "${restored_from:-}" ] || [ ! -f "$restored_from/hysteria.running" ] || _h_restore=1
 	if [ -f /opt/var/kvas/.hysteria_running ]; then
 		_h_restore=1
 		rm -f /opt/var/kvas/.hysteria_running 2>/dev/null
 	fi
-	if [ -f /opt/apps/kvas/hysteria/bin/hysteria ]; then
+	if [ -f /opt/apps/kvas/hysteria/bin/hysteria ] && [ ! -f /opt/var/kvas/svc.hysteria.disabled ]; then
 		[ -f /opt/bin/hysteria ] || ln -sf /opt/apps/kvas/hysteria/bin/hysteria /opt/bin/hysteria
 		[ -f /opt/etc/init.d/S99hysteria ] || ln -sf /opt/apps/kvas/hysteria/etc/init.d/S99hysteria /opt/etc/init.d/S99hysteria
 		case "$_cli" in
 			*Proxy41*|*t2s41*|*hysteria*)
 				log_warning 'Перезапуск Hysteria 2'
-				service_restart 'Hysteria 2' 'S99hysteria'
+				service_restart 'Hysteria 2' 'S99hysteria' || failed=1
 				;;
 			*)
 				if [ -n "${_h_restore}" ]; then
-					# v667: маркер = hysteria была запущена до обновления — снимаем флаг
-					rm -f /opt/var/kvas/svc.hysteria.disabled
 					log_warning 'Восстановление Hysteria 2 после обновления'
-					service_restart 'Hysteria 2' 'S99hysteria'
+					service_restart 'Hysteria 2' 'S99hysteria' || failed=1
 				fi
 				;;
 		esac
@@ -480,25 +497,35 @@ all_services_restart() {
 	# VLESS/xray — запускать если: текущий интерфейс Proxy21 ИЛИ xray установлен (для failover)
 	if is_shadowsocks_enabled ; then
 		log_warning 'Перезапуск клиента ShadowSocks (рестарт всех служб)'
-		service_restart 'клиент ShadowSocks' 'S22shadowsocks'
+		service_restart 'клиент ShadowSocks' 'S22shadowsocks' || failed=1
+	elif [ -f /opt/var/kvas/svc.vless.disabled ]; then
+		:
 	elif is_vless_over_proxy_enabled ; then
 		log_warning 'Перезапуск клиента VLESS'
-		service_restart 'клиента VLESS' 'S24xray'
+		service_restart 'клиента VLESS' 'S24xray' || failed=1
 	elif [ -f /opt/apps/kvas/etc/init.d/S97xray ]; then
 		# xray установлен но не активный — запускаем для failover проверок
 		_xinit="${XRAY_INIT:-}"
 		[ -f "${_xinit}" ] || _xinit=/opt/apps/kvas/etc/init.d/S97xray
-		"${_xinit}" status 2>/dev/null | grep -q alive || "${_xinit}" start &>/dev/null
+		if [ -n "${restored_from:-}" ] && [ -s "$restored_from/kvas.json" ]; then
+			"${_xinit}" restart >/dev/null 2>&1 || failed=1
+		else
+			"${_xinit}" status 2>/dev/null | grep -q alive || "${_xinit}" start &>/dev/null
+		fi
  	fi
 
 	# AmneziaWG (wireproxy-awg) — если установлен
-	if [ -f /opt/apps/kvas/awg/bin/wireproxy ]; then
+	if [ -f /opt/apps/kvas/awg/bin/wireproxy ] && [ ! -f /opt/var/kvas/svc.awg.disabled ]; then
 		[ -f /opt/etc/init.d/S99awg ] || ln -sf /opt/apps/kvas/awg/etc/init.d/S99awg /opt/etc/init.d/S99awg
 		case "$_cli" in
 			*Proxy42*|*awg*)
 				log_warning 'Перезапуск AmneziaWG'
-				service_restart 'AmneziaWG' 'S99awg'
+				service_restart 'AmneziaWG' 'S99awg' || failed=1
 				;;
+			*)
+				if [ -n "${restored_from:-}" ] && [ -f "$restored_from/awg.running" ]; then
+					service_restart 'AmneziaWG' 'S99awg' || failed=1
+				fi;;
 		esac
 	fi
 
@@ -509,8 +536,9 @@ all_services_restart() {
 		kill $(cat /var/run/kvas-failover.pid 2>/dev/null) 2>/dev/null
 		rm -f /var/run/kvas-failover.pid
 		# Запускаем новый
-		/opt/bin/kvas failover start >/dev/null 2>&1
+		/opt/bin/kvas failover start >/dev/null 2>&1 || failed=1
 	fi
+	[ "$failed" = 0 ]
 }
 
 
@@ -1873,6 +1901,10 @@ dnsmasq_install(){
 		ready_status "${?}" "Невозможно остановить сервис dnsmasq"
 	fi
 
+	if [ "$1" = restore ]; then
+		[ -x /opt/etc/init.d/S56dnsmasq ] && cp -p "$restored_from/dnsmasq.conf" "$DNSMASQ_CONFIG"
+		return $?
+	fi
 	ready 'Заменяем файл конфигурации dnsmasq...   '
 	if [ -f "${DNSMASQ_CONFIG}" ]; then
 		config__backup_as_opkg_if_not_exist "${DNSMASQ_CONFIG}"
@@ -3322,6 +3354,10 @@ dns_crypt_install() {
 		ready_status "${?}" "Проблема при остановке службы dnscrypt-proxy2"
 	fi
 
+	if [ "$1" = restore ]; then
+		[ -x /opt/etc/init.d/S09dnscrypt-proxy2 ] && cp -p "$restored_from/dnscrypt-proxy.toml" "$DNSCRYPT_CONFIG"
+		return $?
+	fi
 	if [ -f "${DNSCRYPT_CONFIG}" ]; then
 		config__backup_as_opkg_if_not_exist "${DNSCRYPT_CONFIG}"
 

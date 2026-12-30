@@ -29,8 +29,29 @@ tg_upsert() {
 }
 
 json_str() { printf '%s' "$1" | tr -d '\000-\010\013\015-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN{ORS=""} {if(NR>1) printf "\\n"; print}'; }
-json_error() { printf '{"error":"%s"}\n' "$(json_str "$1")"; exit 0; }
+json_error() {
+	[ "${KVAS_DOWNLOAD:-}" != 1 ] || printf 'HTTP/1.0 400 Bad Request\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n'
+	printf '{"error":"%s"}\n' "$(json_str "$1")"; exit 0
+}
 json_ok()    { printf '{"ok":true,"msg":"%s"}\n' "$(json_str "$1")"; exit 0; }
+
+start_restore() {
+	local src="$1"
+	[ -d "$src" ] || json_error 'Каталог бэкапа не найден'
+	( set -C; : > /tmp/kvas_restore.lock ) 2>/dev/null || { [ -z "$2" ] || rm -rf "$2"; json_error 'Восстановление уже выполняется'; }
+	if [ -n "$2" ]; then
+		local target="/opt/kvas_backup_restore_$(date +%Y%m%d-%H%M%S)_$$"
+		mv "$src" "$target" || { rm -rf "$2"; rm -f /tmp/kvas_restore.lock; json_error 'Не удалось сохранить каталог бэкапа'; }
+		rm -rf "$2"; src=$target; touch "$src"
+	fi
+	rm -f /tmp/kvas_restore.rc /tmp/kvas_restore.log
+	(
+		"$KVAS_BIN" restore "$src" > /tmp/kvas_restore.log 2>&1
+		echo "$?" > /tmp/kvas_restore.rc
+		rm -f /tmp/kvas_restore.lock
+	) </dev/null >/dev/null 2>&1 &
+	printf '{"ok":true,"pending":true,"task":"restore","msg":"Восстановление из бэкапа..."}\n'
+}
 
 urldecode() { echo "$1" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g' | xargs -0 printf; }
 
@@ -183,6 +204,7 @@ reset_fails() {
 check_token() {
 	local t="$1"
 	[ -z "$t" ] && json_error "auth required"
+	case "$t" in *[!a-zA-Z0-9]*) json_error 'invalid token';; esac
 	[ ! -f "$TOKEN_DIR/$t" ] && json_error "invalid token"
 	local created=$(cat "$TOKEN_DIR/$t" 2>/dev/null)
 	[ -z "$created" ] && json_error "token expired"
@@ -1432,7 +1454,10 @@ ${_top}"
 			[ "$_running" = "false" ] && [ -f "$_rc" ] && _rc_val=$(tr -dc '0-9' < "$_rc" 2>/dev/null)
 			_out=""
 			# Сначала обрезаем лог (до 7500 байт), потом экранируем — иначе JSON ломается
-			[ -f "$_log" ] && _out=$(head -c 7500 "$_log" 2>/dev/null | tr -d '\033\r' | sed 's/\[[0-9][0-9;]*[a-zA-Z]//g; s/\[m//g; s/\t/ /g; s/\\/\\\\/g; s/"/\\"/g; s/$/\\n/' | tr -d '\n')
+			if [ -f "$_log" ]; then
+				case "$_task" in restore) _read=tail;; *) _read=head;; esac
+				_out=$($_read -c 7500 "$_log" 2>/dev/null | tr -d '\033\r' | sed 's/\[[0-9][0-9;]*[a-zA-Z]//g; s/\[m//g; s/\t/ /g; s/\\/\\\\/g; s/"/\\"/g; s/$/\\n/' | tr -d '\n')
+			fi
 			printf '{"ok":true,"running":%s,"rc":"%s","log":"%s"}\n' "$_running" "$_rc_val" "$_out"
 			;;
 		tunnel_start)
@@ -1661,9 +1686,9 @@ ${_top}"
 		backup)
 			check_token "$token"
 			# v640: фон + vpn_progress (task=backup), лог = текст результата
-			rm -f /tmp/kvas_backup.lock /tmp/kvas_backup.rc /tmp/kvas_backup.log 2>/dev/null || true
+			( set -C; : > /tmp/kvas_backup.lock ) 2>/dev/null || json_error 'Копия уже создаётся'
+			rm -f /tmp/kvas_backup.rc /tmp/kvas_backup.log
 			(
-				touch /tmp/kvas_backup.lock
 				{
 					_out=$($KVAS_BIN backup 2>&1)
 					_rc=$?
@@ -1678,46 +1703,43 @@ ${_top}"
 			;;
 		restore)
 			check_token "$token"
-			path=$(echo "$QUERY_STRING" | sed 's/.*path=//; s/&.*//' 2>/dev/null)
-			[ "$path" = "$QUERY_STRING" ] && path=""
+			path=$(printf '%s' "$QUERY_STRING" | tr '&' '\n' | sed -n 's/^path=//p' | head -1)
 			# пустой path → последний каталог; если его нет — ошибка
 			if [ -z "$path" ]; then
 				path=$(ls -dt /opt/kvas_backup_* 2>/dev/null | head -1)
 				[ -z "$path" ] && json_error "Нет резервных копий"
 			fi
+			printf '%s\n' "$path" | grep -Eq '^/opt/kvas_backup_[a-zA-Z0-9_-]+$' || json_error 'Неверный каталог бэкапа'
 			[ -d "$path" ] || json_error "Каталог бэкапа не найден: $path"
-			# восстановление + cmd_kvas_init — долго: фоном + vpn_progress (task=restore)
-			rm -f /tmp/kvas_restore.lock /tmp/kvas_restore.rc /tmp/kvas_restore.log 2>/dev/null || true
-			(
-				touch /tmp/kvas_restore.lock
-				{
-					out=$($KVAS_BIN restore "$path" 2>&1); rc=$?
-					echo "$out"
-					echo $rc > /tmp/kvas_restore.rc
-				} > /tmp/kvas_restore.log 2>&1
-				rm -f /tmp/kvas_restore.lock 2>/dev/null || true
-			) >/dev/null 2>&1 &
-			printf '{"ok":true,"pending":true,"task":"restore","msg":"Восстановление из бэкапа..."}\n'
+			start_restore "$path"
 			;;
 		backup_download)
 			check_token "$token"
 			# v640: kvas backup + tar — фон + vpn_progress (task=backup_dl),
 			# лог = JSON {url,name,files} для рендера на клиенте
-			rm -f /tmp/kvas_bak_dl.lock /tmp/kvas_bak_dl.rc /tmp/kvas_bak_dl.log 2>/dev/null || true
+			( set -C; : > /tmp/kvas_bak_dl.lock ) 2>/dev/null || json_error 'Архив уже создаётся'
+			rm -f /tmp/kvas_bak_dl.rc /tmp/kvas_bak_dl.log
 			(
-				touch /tmp/kvas_bak_dl.lock
+				umask 077
 				{
-					$KVAS_BIN backup >/dev/null 2>&1
-					_dir=$(ls -dt /opt/kvas_backup_* 2>/dev/null | head -1)
-					if [ -z "$_dir" ]; then
-						printf 'backup creation failed\n'
+					_result=$("$KVAS_BIN" backup 2>&1); _rc=$?
+					_dir=$(printf '%s\n' "$_result" | sed -n 's/^Резервная копия сохранена: //p' | tail -1)
+					_name=${_dir##*/}
+					_archive=/opt/.$_name.tar.gz
+					if [ "$_rc" != 0 ] || [ ! -d "$_dir" ]; then
+						printf 'Ошибка создания копии: %s\n' "$_result"
+						echo 1 > /tmp/kvas_bak_dl.rc
+					elif ! tar -czf "$_archive.tmp" -C /opt "$_name" || ! mv -f "$_archive.tmp" "$_archive"; then
+						rm -f "$_archive.tmp"
+						echo 'Не удалось создать архив'
+						echo 1 > /tmp/kvas_bak_dl.rc
+					elif [ "$(wc -c < "$_archive")" -gt 268435456 ]; then
+						rm -f "$_archive"
+						echo "Архив больше 256 МиБ. Локальная копия: $_dir"
 						echo 1 > /tmp/kvas_bak_dl.rc
 					else
-						_name=$(basename "$_dir")
-						tar -czf /opt/apps/kvas/bin/monitor/www/kvas_backup.tar.gz -C /opt "$_name" 2>/dev/null
-						_files=$(tar -tzf /opt/apps/kvas/bin/monitor/www/kvas_backup.tar.gz 2>/dev/null | head -30)
-						_files=$(echo "$_files" | tr -d '\033\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g; s/$/\\n/' | tr -d '\n')
-						printf '{"ok":true,"url":"/kvas_backup.tar.gz","name":"%s","files":"%s"}\n' "$_name" "$_files"
+						_files=$(ls -1 "$_dir")
+						printf '{"ok":true,"url":"/cgi-bin/manage.sh?action=backup_file&id=%s","name":"%s","files":"%s"}\n' "$_name" "$_name" "$(json_str "$_files")"
 						echo 0 > /tmp/kvas_bak_dl.rc
 					fi
 				} > /tmp/kvas_bak_dl.log 2>&1
@@ -1725,10 +1747,18 @@ ${_top}"
 			) >/dev/null 2>&1 &
 			printf '{"ok":true,"pending":true,"task":"backup_dl","msg":"Создание архива..."}\n'
 			;;
-		backup_cleanup)
+		backup_file|backup_cleanup)
 			check_token "$token"
-			rm -f /opt/apps/kvas/bin/monitor/www/kvas_backup.tar.gz 2>/dev/null
-			json_ok "cleaned"
+			_id=$(printf '%s' "$QUERY_STRING" | sed 's/.*&id=//;s/&.*//')
+			printf '%s\n' "$_id" | grep -Eq '^kvas_backup_[0-9_-]+$' || json_error 'Неверное имя архива'
+			_archive=/opt/.$_id.tar.gz
+			if [ "$action" = backup_cleanup ]; then
+				rm -f "$_archive" /opt/apps/kvas/bin/monitor/www/kvas_backup.tar.gz || json_error 'Ошибка удаления архива'
+				json_ok 'cleaned'
+			fi
+			[ "$KVAS_DOWNLOAD" = 1 ] && [ -s "$_archive" ] || json_error 'Архив не найден'
+			printf 'HTTP/1.0 200 OK\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename="%s.tar.gz"\r\nCache-Control: no-store\r\nContent-Length: %s\r\n\r\n' "$_id" "$(wc -c < "$_archive")"
+			cat "$_archive"
 			;;
 		restore_upload)
 			check_token "$token"
@@ -1736,15 +1766,16 @@ ${_top}"
 			[ -z "$_post_file" ] && json_error "no POST body"
 			[ -s "$_post_file" ] || json_error "empty body"
 			# безопасно: распаковываем во временный каталог, ищем kvas_backup_*, потом ставим
-			_utmp="/opt/.kvas_restore_$$"
-			rm -rf "$_utmp"
-			mkdir -p "$_utmp"
+			[ ! -f /tmp/kvas_restore.lock ] || json_error 'Восстановление уже выполняется'
+			. /opt/apps/kvas/bin/libs/backup
+			backup_archive_check "$_post_file" 2>/dev/null || json_error 'Неверный архив или превышен лимит распаковки 1 ГиБ'
+			_utmp=$(mktemp -d /opt/.kvas_restore_XXXXXX) || json_error 'Нет места для распаковки'
 			if ! tar -xzf "$_post_file" -C "$_utmp" 2>/dev/null; then
 				rm -rf "$_utmp" "$_post_file"
 				json_error "archive extract failed (не tar.gz?)"
 			fi
 			rm -f "$_post_file"
-			_dir=$(find "$_utmp" -maxdepth 3 -type d -name 'kvas_backup_*' 2>/dev/null | head -1)
+			_dir=$(find "$_utmp" -maxdepth 3 -type d \( -name 'kvas_backup_*' -o -name kvas_uninstall_backup -o -name snapshot \) 2>/dev/null)
 			if [ -z "$_dir" ]; then
 				# архив без родительской папки — файлы прямо в _utmp
 				if [ -f "$_utmp/kvas.conf" ] || [ -f "$_utmp/kvas.list" ] || [ -f "$_utmp/hysteria" ]; then
@@ -1753,17 +1784,9 @@ ${_top}"
 			fi
 			[ -z "$_dir" ] && { rm -rf "$_utmp"; json_error "extract failed: нет kvas_backup_* и нет kvas.conf/kvas.list"; }
 			# переименовываем в свежий /opt/kvas_backup_* чтобы restore нашёл его
-			_target="/opt/kvas_backup_restore_$(date +%Y%m%d-%H%M%S)"
-			if [ "$_dir" != "$_utmp" ]; then
-				mv "$_dir" "$_target" 2>/dev/null || _target="$_dir"
-			else
-				mkdir -p "$_target"
-				cp -rf "$_utmp"/. "$_target"/ 2>/dev/null
-			fi
-			rm -rf "$_utmp"
-			out=$($KVAS_BIN restore "$_target" 2>&1 | head -80 | tr -d '\033\r\n' | sed 's/\[[0-9][0-9;]*[a-zA-Z]//g; s/\[m//g' | sed 's/\\/\\\\/g; s/"/\\"/g; s/$/\\n/' | tr -d '\n')
-			[ -z "$out" ] && out="Restored"
-			printf '{"ok":true,"output":"%s"}\n' "$out"
+			backup_verify "$_dir" >/dev/null 2>&1 || { rm -rf "$_utmp"; json_error 'Архив повреждён или не содержит файлов КВАС'; }
+			chmod 700 "$_dir" || { rm -rf "$_utmp"; json_error 'Не удалось ограничить доступ к копии'; }
+			start_restore "$_dir" "$_utmp"
 			;;
 		parental_list)
 			check_token "$token"

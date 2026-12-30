@@ -848,8 +848,11 @@ version(){
 # ------------------------------------------------------------------------------------------
 set_config_value() {
 	[ -f "${KVAS_CONF_FILE}" ] || touch "${KVAS_CONF_FILE}"
-	if grep -oq "${1}" "${KVAS_CONF_FILE}"; then
-		sed -i "s/\(${1}=\).*/\1${2}/; s/^,//; s/\,/ /g;" "${KVAS_CONF_FILE}"
+	if grep -q "^${1}=" "${KVAS_CONF_FILE}"; then
+		local value
+		value=$(printf '%s' "$2" | sed 's/[\\&|]/\\&/g')
+		if [ "$1" = INFACE_GUEST_ENT ]; then value=$(printf '%s' "$value" | tr ',' ' '); fi
+		sed -i "s|^${1}=.*|${1}=${value}|" "${KVAS_CONF_FILE}"
 	else
 		echo "${1}=${2}" >> "${KVAS_CONF_FILE}"
 	fi
