@@ -40,7 +40,9 @@ cmd_show_kvas_list(){
 	fi
 }
 
-if  echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help' && [ -z "$(get_config_value "SETUP_FINISHED")" ]; then
+# v702: upgrade/update/rollback в гейт не попадают — `kvas upgrade` больше
+# не запускает мастер настройки (и вообще не входит в cmd_install).
+if  echo "${1}" | grep -qvEi 'uninstall|hysteria|failover|aggregator|vpn|route|monitor|ver|help|upgrade|update|rollback' && [ -z "$(get_config_value "SETUP_FINISHED")" ]; then
 	print_line
 	echo "${2}" | grep -qE 'upgrade|true' && warning "Запускаем настройку пакета" || {
 		error "Настройка пакета не завершена, запускаем настройку пакета" "1"
@@ -64,7 +66,7 @@ case "${1}" in
 	tags|add_tags|del_tags) _require tags vpn ;;
  	vless) _require vless vpn ;;
 	aggregator) _require aggregator ;;
- 	awg) _require awg ;;
+ 	awg) _require vless awg ;;
  	xray) _require vless ;;
  	hysteria) _require hysteria vpn ;;
 	failover) _require failover ;;
@@ -451,7 +453,16 @@ case "${1}" in
 
 	vless)
 		case "${2}" in
-			new)	create_vless_config || exit 1
+			new)	# v702: раньше компонент/Proxy21 ставил только setup — при пропуске
+					# настройки соединений (S) ручной `kvas vless new` оставался без
+					# шлюза. cmd_install_proxy_package ставит компонент (если надо)
+					# и создаёт/включает Proxy21.
+					cmd_install_proxy_package || exit 1
+					create_vless_config || exit 1
+					# Proxy21 мог только что появиться — обновляем список интерфейсов,
+					# иначе grep ниже не найдёт ent-id
+					grep -q "^${PROXY_VLESS_NAME}|" "${INFACE_NAMES_FILE}" 2>/dev/null || \
+						show_interface_name_list_process yes
 					start_vless "$(cat ${INFACE_NAMES_FILE} | grep vless | cut -d'|' -f2)"
 					cmd_kvas_init "no" >/dev/null 2>&1
 				;;
@@ -464,7 +475,7 @@ case "${1}" in
 		case "${2}" in
 			install)	cmd_hysteria_install ;;
 			uninstall)	cmd_hysteria_uninstall ;;
-			new)		cmd_hysteria_new ;;
+			new)		ensure_proxy_component || exit 1; cmd_hysteria_new ;;
 			add)		cmd_hysteria_add "${3}" ;;
 			test)		cmd_hysteria_test; _h_rc=$?; [ "${_h_rc}" -ne 0 ] 2>/dev/null && tg_notify test_err "hysteria test: код ${_h_rc}" ;;
 			log)		cmd_hysteria_log ;;
@@ -477,7 +488,7 @@ case "${1}" in
 
 	awg)
 		case "${2}" in
-			new|add)	cmd_awg_new "${3}" ;;
+			new|add)	ensure_proxy_component || exit 1; cmd_awg_new "${3}" ;;
 			install)	cmd_awg_install ;;
 			uninstall)	cmd_awg_uninstall ;;
 			test)		cmd_awg_test; _a_rc=$?; [ "${_a_rc}" -ne 0 ] 2>/dev/null && tg_notify test_err "awg test: код ${_a_rc}" ;;

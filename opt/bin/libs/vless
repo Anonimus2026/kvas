@@ -252,6 +252,33 @@ cmd_install_proxy_package() {
 set +xeu
 }
 
+ensure_proxy_component(){
+#-------------------------------------------------------------------------------
+#
+#	Ставит компонент Keenetic «Proxy client» (нужен для всех socks5-шлюзов
+#	Proxy21/41/42), САМ Proxy21 при этом НЕ создаёт — его создаёт
+#	create_proxy_interface или мастер настройки только для vless/aggregator.
+#
+#	v702: общий для мастера настройки (setup) и ручных команд
+#	`kvas hysteria new` / `kvas awg new`. Раньше компонент ставился только
+#	безусловным cmd_install_proxy_package в setup — при пропуске настройки
+#	соединений (S) ручные new оставались без компонента и не могли создать
+#	socks5-шлюз.
+#
+#	Возвращает 1, если установка только запущена (Keenetic требует
+#	перезагрузки) либо компонент недоступен. Строка «kvas vless» в
+#	/opt/etc/profile продолжит установку после ребута (её убирает
+#	create_proxy_interface либо повторный вход в этот же шаг).
+#-------------------------------------------------------------------------------
+	if has_package_installed 'Proxy client'; then
+		# строка продолжения после ребута больше не нужна
+		sed -i '/kvas vless/d' /opt/etc/profile 2>/dev/null
+		return 0
+	fi
+	grep -q 'kvas vless' /opt/etc/profile 2>/dev/null || echo "kvas vless" >> /opt/etc/profile
+	system_packages_action install proxy opkg-kmod-netfilter opkg-kmod-netfilter-addons
+}
+
 
 create_proxy_interface(){
 #-------------------------------------------------------------------------------
@@ -286,6 +313,12 @@ create_proxy_interface(){
 
     # создаем интерфейс для Proxy клиента и задает ему его свойства по умолчанию
     api_post_query "${data}" "" &> /dev/null
+
+    # v702: сразу ВКЛЮЧАЕМ интерфейс. Раньше здесь было только создание —
+    # шлюз появлялся в списке, но оставался выключенным («Kvas-proxy-vless
+    # создалось, но не включился»). Hysteria/AWG после создания шлют
+    # {"up": true} — теперь vless делает так же.
+    api_post_query '[{"interface": {"name": "'${PROXY_VLESS_NAME}'", "up": true}}]' "" &> /dev/null
 
     # удаляем запись в файле /opt/etc/profile, чтобы прекратить повторную установку Proxy клиента
     # DEBUG - восстановить после отладки

@@ -24,7 +24,10 @@ if [ "$1" = "configure" ]; then
     # Refresh previously copied hooks as well as symlinks, without enabling paused VPNs.
     _ndm=/opt/etc/ndm
     if [ -f "$_ndm/ifstatechanged.d/100-kvas-vpn" ] || [ -f "$_ndm/iflayerchanged.d/100-kvas-vpn" ]; then
-        _major=$(curl -fs -m 5 localhost:79/rci/show/version | jq -r '.title // "" | match("[0-9]+(?=\\.)").string' 2>/dev/null)
+        # v702: Entware jq без Oniguruma — match() здесь падал. Заголовок
+        # берём обычным jq, major-номер (первое число с точкой) — grep'ом.
+        _title=$(curl -fs -m 5 localhost:79/rci/show/version | jq -r '.title // ""' 2>/dev/null)
+        _major=$(printf '%s' "${_title}" | grep -oE '[0-9]+\.' | head -n 1 | tr -d '.')
         if [ "$_major" -ge 4 ] 2>/dev/null; then
             mkdir -p "$_ndm/iflayerchanged.d" &&
             ln -sf /opt/apps/kvas/etc/ndm/iflayerchanged.d/100-kvas-vpn "$_ndm/iflayerchanged.d/100-kvas-vpn" &&
@@ -43,7 +46,7 @@ if [ "$1" = "configure" ]; then
     fi
     # APP_RELEASE — из Version установленного пакета (раньше был хардкод 549)
     _rel=$(opkg status kvas 2>/dev/null | sed -n 's/^Version: //p' | head -1 | sed -n 's/.*beta-10-\([0-9][0-9]*\).*/\1/p')
-    [ -z "${_rel}" ] && _rel=701
+    [ -z "${_rel}" ] && _rel=702
     if grep -q "^APP_RELEASE=" "${kvas_conf}" 2>/dev/null; then
         sed -i "s/^APP_RELEASE=.*/APP_RELEASE=${_rel}/" "${kvas_conf}"
     else
@@ -124,7 +127,21 @@ if [ "$1" = "configure" ]; then
         done
     fi
 
-    /opt/apps/kvas/bin/kvas init >/dev/null 2>&1 &
+    # v702: мастер настройки запускается сразу после ЧИСТОЙ установки.
+    # При обновлении/переустановке поверх существующей конфигурации
+    # SETUP_FINISHED=true (см. выше) — мастер не показываем.
+    # Запускаем С ЗАДЕРЖКОЙ в фоне: postinst выполняется ВНУТРИ транзакции
+    # opkg, и вложенный opkg update/install из setup упёрся бы в лок opkg.
+    # Через 2 секунды транзакция завершена — мастер стартует с терминала
+    # (/dev/tty). Если терминала нет — мастер отложится до первого запуска
+    # kvas (гейт по SETUP_FINISHED в bin/kvas).
+    _kvas_need_setup=""
+    [ -z "$(sed -n 's/^SETUP_FINISHED=//p' "${kvas_conf}" 2>/dev/null | head -1)" ] && _kvas_need_setup=1
+    if [ -n "${_kvas_need_setup}" ] && [ -t 0 ]; then
+        ( sleep 2; exec /opt/apps/kvas/bin/kvas setup < /dev/tty > /dev/tty 2>&1 ) >/dev/null 2>&1 &
+    else
+        /opt/apps/kvas/bin/kvas init >/dev/null 2>&1 &
+    fi
     # Web UI — запускаем при чистой установке (если ещё не запущен)
     if ! pgrep -f "kvas.*monitor.*web" >/dev/null 2>&1 && ! pgrep -f "httpd.sh" >/dev/null 2>&1; then
         /opt/bin/kvas monitor web start >/dev/null 2>&1 &

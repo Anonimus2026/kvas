@@ -398,7 +398,12 @@ backup_copy(){
 
 get_firmware_version(){
 #	номер версии фирменной Keenetic ОС
-	curl -fsS -m 5 localhost:79/rci/show/version | jq -r '.title // "" | match("[0-9]+(\\.[0-9]+)+").string'
+#	v702: Entware jq собран БЕЗ Oniguruma — match() падал с
+#	«jq was compiled without ONIGURUMA regex library» (get_hook_dir получал
+#	пустую версию и ставил не тот хук). Заголовок достаём обычным jq#	(без регулярки), номер ищем grep'ом — работает и с jq без oniguruma.
+	local _title
+	_title=$(curl -fsS -m 5 localhost:79/rci/show/version | jq -r '.title // ""' 2>/dev/null)
+	printf '%s' "${_title}" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1
 }
 
 get_hook_dir(){
