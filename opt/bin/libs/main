@@ -148,7 +148,7 @@ MINUS=9
 check_crypto_ssr_libs(){
 
 	[ -f /opt/lib/libmbedcrypto.so.16 ] || {
-		opkg install libmbedtls &> /dev/null
+		[ "${KVAS_POSTINST:-0}" = 1 ] || opkg install libmbedtls &> /dev/null
 		local libmbedcrypto=$(find /opt/lib/ -type f -name "libmbedcrypto.so*" | head -1)
 		[ -n "${libmbedcrypto}" ] && ln -sf "${libmbedcrypto}" /opt/lib/libmbedcrypto.so.16
 	}

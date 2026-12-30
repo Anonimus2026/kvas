@@ -682,7 +682,7 @@ setup_wizard_select(){
 		print_line
 		warning "Мастер настройки КВАС — выбор соединений"
 		print_line
-		echo "  Введите номера через пробел или запятую (например: 1 4)"
+		echo "  Введите номера через пробел или запятую и нажмите Enter (например: 1 4)"
 		echo -e "   ${GREEN}1${NOCL}) vless       — VLESS (xray), socks5-шлюз ${PROXY_VLESS_DESC}"
 		echo -e "   ${GREEN}2${NOCL}) hysteria    — Hysteria 2 (резервный туннель/автопереключение)"
 		echo -e "   ${GREEN}3${NOCL}) shadowsocks — Shadowsocks (прозрачный прокси)"
@@ -691,12 +691,13 @@ setup_wizard_select(){
 		echo -e "   ${GREEN}S${NOCL}) Пропустить настройку соединений (настроить позже)"
 		echo -e "   ${GREEN}Q${NOCL}) Выход"
 		echo -en "${BLUE}Ваш выбор:${NOCL} "
-		if ! read -r _input; then
+		if ! IFS= read -r _input; then
+			printf '\nВвод прерван. Для продолжения запустите kvas.\n'
 			WIZ_CONNECTIONS=""
 			WIZ_RAN=0
 			return 0
 		fi
-		_input=$(printf '%s' "${_input}" | tr ',' ' ')
+		_input=$(printf '%s' "${_input}" | tr ',' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 		case "${_input}" in
 			[qQ])
 				exit_q
@@ -969,7 +970,8 @@ cmd_install(){
 	# до старта самих DNS-серверов
 	ip4__ipset__create_list
 
-#	обновляем itpables
+#	В postinst зависимости уже установлены, а opkg удерживает блокировку.
+	if [ "${KVAS_POSTINST:-0}" != 1 ]; then
 	ready 'Обновляем пакеты opkg'
 	# v703: postinst запускает настройку одновременно с другими opkg-процессами
 	# (обновление Entware, установка xray) — ждем освобождения opkg-блокировки,
@@ -988,6 +990,7 @@ cmd_install(){
 		opkg install dnsmasq-full --force-maintainer >/dev/null 2>&1
 		opkg install iptables nano-full >/dev/null 2>&1
 	} && when_ok 'ГОТОВО' || when_bad 'ОШИБКА'
+	fi
 
 	# Устанавливаем прокси пакет
 	# v702: при чистой установке Proxy-шлюз готовит мастер настройки — и только
@@ -1014,7 +1017,7 @@ cmd_install(){
 	chmod +x "${KVAS_START_FILE}"
 
 	# Если не установлен xray - устанавливаем его
-	has_xray_installed || opkg install xray >/dev/null 2>&1
+	[ "${KVAS_POSTINST:-0}" = 1 ] || has_xray_installed || opkg install xray >/dev/null 2>&1
 	# Создаем ссылку на наш скрипт для запуска xray в /opt/etc/init.d 
 	[ -f "${XRAY_INIT}" ] || ln -s /opt/apps/kvas/etc/init.d/S97xray ${XRAY_INIT}
 
@@ -1050,11 +1053,11 @@ cmd_install(){
 			_kvas_do_restore='y'
 		elif [ "${_kvas_backup_real}" = 1 ]; then
 			print_line
-			ready "Обнаружена резервная копия конфигурации KVAS:"
+			echo "Обнаружена резервная копия конфигурации KVAS:"
 			# показываем, что именно лежит в бэкапе (с датами файлов)
 			ls -l "${KVAS_BACKUP_PATH}" 2>/dev/null | sed 's/^/    /'
 			[ -d /opt/kvas_uninstall_backup ] && \
-				ready "Также найдена копия полного удаления: /opt/kvas_uninstall_backup"
+				echo "Также найдена копия полного удаления: /opt/kvas_uninstall_backup"
 			read_ynq_timer "Восстановить настройки из бэкапа? (нет — старт с конфигов по умолчанию)" _kvas_do_restore N 30
 			case "${_kvas_do_restore}" in [qQ]) exit 1;; esac
 		fi
@@ -1071,7 +1074,7 @@ cmd_install(){
 				fi
 			;;
 			*)
-				ready "Восстановление пропущено — используем конфиги по умолчанию."
+				echo "Восстановление пропущено — используем конфиги по умолчанию."
 				# временно прячем бэкап, чтобы restore_backups взял дефолты, потом возвращаем (бэкап не удаляем)
 				[ -d "${KVAS_BACKUP_PATH}" ] && mv "${KVAS_BACKUP_PATH}" "${KVAS_BACKUP_PATH}.preserved" 2>/dev/null
 				_ubk=0; [ -d /opt/kvas_uninstall_backup ] && { _ubk=1; mv /opt/kvas_uninstall_backup /opt/kvas_uninstall_backup.preserved 2>/dev/null; }

@@ -230,6 +230,11 @@ _decode_awg_file() {
 
     # Проверяем наличие python3
     if ! command -v python3 >/dev/null 2>&1; then
+        if [ "${KVAS_POSTINST:-0}" = 1 ]; then
+            echo 'Для сжатого профиля после установки выполните: opkg install python3-base && kvas awg new'
+            rm -f "$_rawfile"
+            return 1
+        fi
         echo "python3 не найден, устанавливаем..."
         opkg update >/dev/null 2>&1
         opkg install python3-base >/dev/null 2>&1

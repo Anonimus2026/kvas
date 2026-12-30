@@ -75,7 +75,7 @@ if [ "${_kvas_gate}" != 0 ]; then
 		print_line
 	}
 	_require setup vpn vless route check monitor hosts
-	cmd_install "${2}"
+	cmd_install "${2}" || exit 1
 	print_line
 	exit 0
 fi

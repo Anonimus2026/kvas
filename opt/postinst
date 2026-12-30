@@ -59,7 +59,7 @@ if [ "$1" = "configure" ]; then
     fi
     # APP_RELEASE — из Version установленного пакета (раньше был хардкод 549)
     _rel=$(opkg status kvas 2>/dev/null | sed -n 's/^Version: //p' | head -1 | sed -n 's/.*beta-10-\([0-9][0-9]*\).*/\1/p')
-    [ -z "${_rel}" ] && _rel=704
+    [ -z "${_rel}" ] && _rel=705
     if grep -q "^APP_RELEASE=" "${kvas_conf}" 2>/dev/null; then
         sed -i "s/^APP_RELEASE=.*/APP_RELEASE=${_rel}/" "${kvas_conf}"
     else
@@ -143,18 +143,15 @@ if [ "$1" = "configure" ]; then
     # v702: мастер настройки запускается сразу после ЧИСТОЙ установки.
     # При обновлении/переустановке поверх существующей конфигурации
     # SETUP_FINISHED=true (см. выше) — мастер не показываем.
-    # Запускаем С ЗАДЕРЖКОЙ в фоне: postinst выполняется ВНУТРИ транзакции
-    # opkg, и вложенный opkg update/install из setup упёрся бы в лок opkg.
-    # Через 5 секунд транзакция завершена — мастер стартует с терминала
-    # (/dev/tty). Если терминала нет — setup выполнится в фоне, а мастер
-    # отложится до первого интерактивного запуска kvas
-    # (SETUP_WIZARD_TODO, см. bin/kvas).
+    # Пока opkg на переднем плане, ввод принадлежит мастеру. После возврата
+    # из postinst читать /dev/tty нельзя: там уже работает оболочка.
     _kvas_need_setup=""
     [ -z "$(sed -n 's/^SETUP_FINISHED=//p' "${kvas_conf}" 2>/dev/null | head -1)" ] && _kvas_need_setup=1
     if [ -n "${_kvas_need_setup}" ] && [ -t 0 ]; then
-        ( sleep 5; exec /opt/apps/kvas/bin/kvas setup < /dev/tty > /dev/tty 2>&1 ) >/dev/null 2>&1 &
+        KVAS_POSTINST=1 /opt/apps/kvas/bin/kvas setup ||
+            echo 'Настройка прервана. Для продолжения запустите kvas.' >&2
     else
-        /opt/apps/kvas/bin/kvas init >/dev/null 2>&1 &
+        /opt/apps/kvas/bin/kvas init </dev/null >/dev/null 2>&1 &
     fi
     # Web UI — запускаем при чистой установке (если ещё не запущен)
     if ! pgrep -f "kvas.*monitor.*web" >/dev/null 2>&1 && ! pgrep -f "httpd.sh" >/dev/null 2>&1; then
