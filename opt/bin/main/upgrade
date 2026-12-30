@@ -387,7 +387,8 @@ fi
 
 #--------------------------------------------------------------------------------------------------------------
 # обновление: opkg-reinstall поверх (конфиги /opt/etc сохраняются — без потери настроек)
-if [ -f /opt/bin/kvas ] && kvas 2>/dev/null | grep -q "Настройка пакета не завершена" ; then
+# Вызов kvas без аргументов здесь запускал отложенный мастер внутри upgrade.
+if [ "${remove_mode}" = full ] && [ -f /opt/bin/kvas ] && ! grep -q '^SETUP_FINISHED=true' /opt/etc/kvas.conf; then
 	ready "Удаляем незавершенную ранее установку пакета ..."
 	kvas uninstall "${remove_mode}" yes &>/dev/null && when_ok || when_err
 	ready "Устанавливаем новую версию пакета [${version}]..."

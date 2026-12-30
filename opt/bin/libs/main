@@ -822,7 +822,8 @@ get_config_value() {
 		return
 	fi
 
-	grep -- "^${key}=" "${KVAS_CONF_FILE}" | head -n 1 | cut -d'=' -f2
+	# В шаблонах v702/v703 пустое значение могло содержать один CR.
+	grep -- "^${key}=" "${KVAS_CONF_FILE}" | head -n 1 | cut -d'=' -f2 | tr -d '\r'
 }
 
 APP_VERSION=$(get_config_value APP_VERSION)

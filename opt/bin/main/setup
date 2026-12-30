@@ -898,11 +898,6 @@ setup_wizard_run(){
 	setup_wizard_select
 	if [ "${WIZ_RAN}" = 1 ]; then
 		setup_wizard_configure || return 1
-	else
-#		мастер не показан (нет терминала) — прежнее поведение установки:
-#		ставим Proxy-пакет и создаём шлюз базово
-		show_interface_name_list_process no
-		cmd_install_proxy_package || return 1
 	fi
 	return 0
 }
@@ -951,7 +946,7 @@ cmd_install(){
 	fi
 	# При обновлении НЕ удаляем бэкапы конфигов (save_backups сделал их до opkg remove).
 	# v645: при свежем setup тоже НЕ удаляем kvas.list из бэкапа — он восстановится ниже.
-	[ "${update_mode}" = "true" ] || {
+	[ "${update_mode}" = "true" ] || [ "${_kvas_backup_real}" = 1 ] || {
 		if [ -f "${KVAS_LIST_FILE_BACKUP}" ]; then
 			# сохраняем только kvas.list, остальное можно сбросить
 			_tmp_kvas_list_bkp=$(mktemp 2>/dev/null || echo /tmp/kvas_list_preserve.$$)
@@ -1083,11 +1078,6 @@ cmd_install(){
 				restore_backups
 				[ -d "${KVAS_BACKUP_PATH}.preserved" ] && mv "${KVAS_BACKUP_PATH}.preserved" "${KVAS_BACKUP_PATH}" 2>/dev/null
 				[ "${_ubk}" = 1 ] && [ -d /opt/kvas_uninstall_backup.preserved ] && mv /opt/kvas_uninstall_backup.preserved /opt/kvas_uninstall_backup 2>/dev/null
-				# v703: ВТОРОЙ restore_backups убирал «пропуск» — бэкап
-				# восстанавливался повторно, INFACE_* возвращались из старого
-				# конфига и установка уходила в подключение несуществующего
-				# интерфейса. Теперь при «нет» действительно используем
-				# конфиги по умолчанию, а бэкап просто сохраняем.
 			;;
 		esac
 
@@ -1224,7 +1214,7 @@ cmd_install(){
 	# настройки соединений не показан. Запоминаем, что он впереди: следующий
 	# интерактивный запуск kvas покажет мастер (см. гейт в bin/kvas).
 	# Если соединения уже есть (обновление) или мастер отработал — флаг снимаем.
-	if [ "${WIZ_RAN}" != 1 ] && [ -z "$(get_config_value INFACE_ENT)" ]; then
+	if [ "${WIZ_RAN}" != 1 ] && { [ -z "$(get_config_value INFACE_ENT)" ] || [ -z "$(get_config_value INFACE_CLI)" ]; }; then
 		set_config_value 'SETUP_WIZARD_TODO' 'true'
 	else
 		set_config_value 'SETUP_WIZARD_TODO' ''
@@ -1242,7 +1232,7 @@ cmd_install(){
 	# Отложенная установка Hysteria — только если её НЕ настроил мастер настройки
 	# (v702: hysteria входит в мультивыбор мастера; при успешной настройке
 	# мастер сам ставит SETUP_HYSTERIA=done)
-	if ! grep -q "SETUP_HYSTERIA=done" "${KVAS_CONF_FILE}" 2>/dev/null && \
+	if [ "${update_mode}" = true ] && [ -t 0 ] && ! grep -q "SETUP_HYSTERIA=done" "${KVAS_CONF_FILE}" 2>/dev/null && \
 	   ! _wiz_selected hysteria; then
 		_kvas_hyst='n'
 		print_line
